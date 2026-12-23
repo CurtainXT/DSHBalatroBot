@@ -79,7 +79,9 @@ class RawCard(BaseModel):
     @field_validator("value", "modifier", "state", "cost", mode="before")
     @classmethod
     def _none_model_to_empty(cls, value: Any) -> Any:
-        return {} if value is None else value
+        if value is None or (isinstance(value, list) and not value):
+            return {}
+        return value
 
 
 class RawArea(BaseModel):
@@ -94,7 +96,7 @@ class RawArea(BaseModel):
     @classmethod
     def _empty_object_to_list(cls, value: Any) -> Any:
         # Lua 的空表可能被序列化为 {} 或 []。
-        if isinstance(value, dict) and not value:
+        if value is None or (isinstance(value, dict) and not value):
             return []
         return value
 
@@ -148,7 +150,7 @@ class RawGameState(BaseModel):
     stake: str | None = None
     seed: str | None = None
     won: bool | None = False
-    used_vouchers: dict[str, str] = Field(default_factory=dict)
+    used_vouchers: dict[str, Any] = Field(default_factory=dict)
     hands: dict[str, RawHandInfo] = Field(default_factory=dict)
     round: RawRound = Field(default_factory=RawRound)
     blinds: dict[str, RawBlind] = Field(default_factory=dict)
@@ -455,6 +457,8 @@ class StateView(BaseModel):
                     kind=offer.kind,
                     key=key,
                     name=_text(card.label) or key,
+                    rank=_text(card.value.rank),
+                    suit=_text(card.value.suit),
                     price=card.cost.buy,
                     effect=_text(card.value.effect),
                     **_modifier_fields(card),

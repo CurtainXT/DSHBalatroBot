@@ -399,6 +399,8 @@ def create_server(
                     f"当前状态 {view.state} 不能重排小丑牌，需要 "
                     "SELECTING_HAND、SHOP 或 SMODS_BOOSTER_OPENED",
                 )
+            if len(view.jokers) == 0:
+                raise ActionError("NOT_ALLOWED", "当前没有小丑牌可重排")
             normalized = _validate_order(order, len(view.jokers))
             new_view = await _call_and_view(
                 rpc, "rearrange", {"jokers": normalized}

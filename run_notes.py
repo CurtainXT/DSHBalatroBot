@@ -142,24 +142,26 @@ def _write_notes_unlocked(target: Path, notes: list[dict[str, Any]]) -> None:
         )
         temp_path = Path(temp_name)
         try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-                json.dump(
-                    {"notes": notes},
-                    handle,
-                    ensure_ascii=False,
-                    indent=2,
-                )
-                handle.write("\n")
-                handle.flush()
-                os.fsync(handle.fileno())
+            handle = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
         except Exception:
-            # fdopen 成功时 with 会负责关闭 fd；若 fdopen 本身失败则手工关闭。
+            # 只在 fdopen 失败时手工关闭 fd；成功移交后由 with 负责关闭。
             try:
                 os.close(fd)
             except OSError:
                 pass
             raise
+        with handle:
+            json.dump(
+                {"notes": notes},
+                handle,
+                ensure_ascii=False,
+                indent=2,
+            )
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(temp_path, target)
+        temp_path = None
     except OSError as exc:
         raise RunNotesError(
             "MEMORY_WRITE_ERROR",

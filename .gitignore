@@ -13,6 +13,7 @@ dist/
 
 # Local runtime data and secrets
 memory.json
+*.tmp
 .env
 .env.*
 !.env.example
