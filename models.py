@@ -1,0 +1,518 @@
+"""BalatroBot 原始状态模型，以及面向 MCP 客户端的精简状态视图。
+
+Raw* 模型尽量宽容 BalatroBot 的稀疏 JSON（它只在部分字段有值时才输出字段），
+并忽略未来新增字段。StateView 则只保留决策所需信息，字段名固定、适合直接输出
+给模型或用户。
+"""
+
+from __future__ import annotations
+
+from typing import Any, Literal, Mapping, NamedTuple
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+def _text(value: str | None) -> str | None:
+    """把空白字符串规范为 None，其余字符串仅去除首尾空白。"""
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+# ---------------------------------------------------------------------------
+# BalatroBot / gamestate 原始结构
+# ---------------------------------------------------------------------------
+
+
+class RawCardValue(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    suit: str | None = None
+    rank: str | None = None
+    effect: str | None = ""
+
+
+class RawCardModifier(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    seal: str | None = None
+    edition: str | None = None
+    enhancement: str | None = None
+    eternal: bool | None = False
+    perishable: int | None = None
+    rental: bool | None = False
+
+
+class RawCardState(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    debuff: bool | None = False
+    hidden: bool | None = False
+    highlight: bool | None = False
+
+
+class RawCardCost(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    sell: int = 0
+    buy: int = 0
+
+
+class RawCard(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    id: int = 0
+    key: str = ""
+    set: str = ""
+    label: str = ""
+    value: RawCardValue = Field(default_factory=RawCardValue)
+    modifier: RawCardModifier = Field(default_factory=RawCardModifier)
+    state: RawCardState = Field(default_factory=RawCardState)
+    cost: RawCardCost = Field(default_factory=RawCardCost)
+
+    @field_validator("key", "set", "label", mode="before")
+    @classmethod
+    def _none_text_to_empty(cls, value: Any) -> Any:
+        return "" if value is None else value
+
+    @field_validator("value", "modifier", "state", "cost", mode="before")
+    @classmethod
+    def _none_model_to_empty(cls, value: Any) -> Any:
+        return {} if value is None else value
+
+
+class RawArea(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    count: int = 0
+    limit: int = 0
+    highlighted_limit: int | None = None
+    cards: list[RawCard] = Field(default_factory=list)
+
+    @field_validator("cards", mode="before")
+    @classmethod
+    def _empty_object_to_list(cls, value: Any) -> Any:
+        # Lua 的空表可能被序列化为 {} 或 []。
+        if isinstance(value, dict) and not value:
+            return []
+        return value
+
+
+class RawRound(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    hands_left: int = 0
+    hands_played: int = 0
+    discards_left: int = 0
+    discards_used: int = 0
+    reroll_cost: int = 0
+    chips: int | float = 0
+
+
+class RawBlind(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    type: str = ""
+    status: str = ""
+    name: str = ""
+    effect: str = ""
+    score: int | float = 0
+    tag_name: str = ""
+    tag_effect: str = ""
+
+
+class RawHandInfo(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    order: int = 0
+    level: int = 1
+    chips: int | float = 0
+    mult: int | float = 0
+    played: int = 0
+    played_this_round: int = 0
+    # 两种可能的结构（键值对列表或其它 JSON 表）都不影响 StateView，直接忽略细节。
+    example: Any = None
+
+
+class RawGameState(BaseModel):
+    """BalatroBot ``gamestate`` 返回值的宽容解析模型。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    state: str
+    round_num: int = 0
+    ante_num: int = 0
+    money: int = 0
+    deck: str | None = None
+    stake: str | None = None
+    seed: str | None = None
+    won: bool | None = False
+    used_vouchers: dict[str, str] = Field(default_factory=dict)
+    hands: dict[str, RawHandInfo] = Field(default_factory=dict)
+    round: RawRound = Field(default_factory=RawRound)
+    blinds: dict[str, RawBlind] = Field(default_factory=dict)
+    jokers: RawArea | None = None
+    consumables: RawArea | None = None
+    cards: RawArea | None = None
+    hand: RawArea | None = None
+    shop: RawArea | None = None
+    vouchers: RawArea | None = None
+    packs: RawArea | None = None
+    pack: RawArea | None = None
+
+    @field_validator(
+        "jokers",
+        "consumables",
+        "cards",
+        "hand",
+        "shop",
+        "vouchers",
+        "packs",
+        "pack",
+        mode="before",
+    )
+    @classmethod
+    def _area_empty_list_to_none(cls, value: Any) -> Any:
+        if isinstance(value, list) and not value:
+            return None
+        return value
+
+    @field_validator(
+        "used_vouchers", "hands", "round", "blinds", mode="before"
+    )
+    @classmethod
+    def _none_to_empty_mapping(cls, value: Any) -> Any:
+        # Lua 空表既可能序列化成 {}，也可能被编码成 []。
+        if value is None or (isinstance(value, list) and not value):
+            return {}
+        return value
+
+
+# ---------------------------------------------------------------------------
+# 商店候选统一映射（StateView 与后续传输/动作层共用）
+# ---------------------------------------------------------------------------
+
+
+class ShopRef(NamedTuple):
+    """一个可购买项及其对应的 BalatroBot ``buy`` 参数索引。"""
+
+    kind: Literal["card", "voucher", "pack"]
+    kind_index: int
+    card: RawCard
+
+
+def shop_offers(raw: RawGameState) -> list[ShopRef]:
+    """按 StateView.shop 的顺序展开商店候选。
+
+    顺序：shop.cards -> vouchers.cards -> packs.cards。StateView.shop 的 ``i``
+    是在这个展开列表里的连续索引；``kind_index`` 是传回 BalatroBot
+    ``buy`` 时对应 ``card`` / ``voucher`` / ``pack`` 的 0-based 索引。
+    """
+
+    offers: list[ShopRef] = []
+    for kind, area in (
+        ("card", raw.shop),
+        ("voucher", raw.vouchers),
+        ("pack", raw.packs),
+    ):
+        if area is None:
+            continue
+        for kind_index, card in enumerate(area.cards):
+            offers.append(ShopRef(kind, kind_index, card))  # type: ignore[arg-type]
+    return offers
+
+
+# ---------------------------------------------------------------------------
+# 精简状态视图
+# ---------------------------------------------------------------------------
+
+
+class CardView(BaseModel):
+    """手牌 / 小丑 / 消耗牌 / 开包候选共用的精简卡牌视图。"""
+
+    i: int = Field(description="在所属列表中的 0-based 索引。")
+    key: str | None = None
+    name: str | None = None
+    rank: str | None = None
+    suit: str | None = None
+    enhancement: str | None = None
+    edition: str | None = None
+    seal: str | None = None
+    eternal: bool | None = None
+    perishable: int | None = Field(
+        default=None, description="易腐：仅剩的正整数回合数。"
+    )
+    rental: bool | None = None
+    debuff: bool | None = None
+    effect: str | None = Field(
+        default=None, description="游戏给出的效果说明；小丑会带当前数值状态。"
+    )
+    sell: int | None = None
+
+
+class ShopOfferView(CardView):
+    """StateView.shop 中一个统一编号的可购买项。"""
+
+    kind: Literal["card", "voucher", "pack"]
+    price: int = Field(description="当前购买价格（cost.buy）。")
+
+
+class BlindView(BaseModel):
+    name: str
+    status: str
+    score: int | float
+    effect: str | None = None
+    tag_name: str | None = None
+    tag_effect: str | None = None
+
+
+def _modifier_fields(card: RawCard) -> dict[str, Any]:
+    modifiers = card.modifier
+    return {
+        "enhancement": _text(modifiers.enhancement),
+        "edition": _text(modifiers.edition),
+        "seal": _text(modifiers.seal),
+        "eternal": True if modifiers.eternal else None,
+        "perishable": (
+            modifiers.perishable
+            if modifiers.perishable is not None and modifiers.perishable > 0
+            else None
+        ),
+        "rental": True if modifiers.rental else None,
+    }
+
+
+def _debuff_field(card: RawCard) -> dict[str, Any]:
+    return {"debuff": True if card.state.debuff else None}
+
+
+def _hand_card_view(index: int, card: RawCard) -> CardView:
+    rank = _text(card.value.rank)
+    suit = _text(card.value.suit)
+    data: dict[str, Any] = {
+        "i": index,
+        "key": _text(card.key),
+        "rank": rank,
+        "suit": suit,
+        **_modifier_fields(card),
+        **_debuff_field(card),
+    }
+    # 普通扑克牌用 rank+suit 即可；石头等无点数花色的牌补上名称方便识别。
+    if rank is None and suit is None:
+        data["name"] = _text(card.label)
+    return CardView(**data)
+
+
+def _owned_card_view(index: int, card: RawCard) -> CardView:
+    key = _text(card.key)
+    data: dict[str, Any] = {
+        "i": index,
+        "key": key,
+        "name": _text(card.label) or key,
+        "effect": _text(card.value.effect),
+        **_modifier_fields(card),
+        **_debuff_field(card),
+        "sell": card.cost.sell,
+    }
+    return CardView(**data)
+
+
+def _pack_card_view(index: int, card: RawCard) -> CardView:
+    key = _text(card.key)
+    data: dict[str, Any] = {
+        "i": index,
+        "key": key,
+        "name": _text(card.label) or key,
+        "rank": _text(card.value.rank),
+        "suit": _text(card.value.suit),
+        "effect": _text(card.value.effect),
+        **_modifier_fields(card),
+        **_debuff_field(card),
+    }
+    return CardView(**data)
+
+
+class StateView(BaseModel):
+    """供决策使用的精简状态。
+
+    - ``hand`` / ``jokers`` / ``consumables`` / ``pack`` 中每张牌的 ``i`` 是所属
+      列表里的 0-based 索引，可直接用于对应的对局操作。
+    - ``shop`` 是购买用统一候选列表：商店卡牌、优惠券、卡包依次展开，``i`` 用于
+      ``buy``；具体类型见 ``kind``。
+    - ``hand_levels`` 只列出已升级（等级 > 1）的牌型，未列出者均为 1 级。
+    - ``blinds`` 始终包含 small / big / boss 三个键；Boss 的 ``name`` 与
+      ``effect`` 即 Boss 名称和效果描述，小型/大型盲注的 ``tag_name`` /
+      ``tag_effect`` 表示跳过奖励。
+    """
+
+    state: str
+    round_num: int = 0
+    ante_num: int = 0
+    money: int = 0
+    deck: str | None = None
+    stake: str | None = None
+    won: bool | None = None
+    current_blind: Literal["small", "big", "boss"] | None = Field(
+        default=None,
+        description=(
+            "BLIND_SELECT 时为 SELECT 的盲注；对局中为 CURRENT 的盲注；"
+            "ROUND_EVAL 结算时为刚击败的盲注。"
+        ),
+    )
+    blind_target: int | float | None = Field(
+        default=None, description="当前（或正在选择的）盲注目标分。"
+    )
+    current_score: int | float = Field(
+        default=0, description="当前盲注已得分（round.chips）。"
+    )
+    hands_left: int = 0
+    discards_left: int = 0
+    reroll_cost: int | None = None
+    joker_limit: int | None = Field(
+        default=None, description="小丑牌槽位上限（raw.jokers.limit）。"
+    )
+    consumable_limit: int | None = Field(
+        default=None, description="消耗牌槽位上限（raw.consumables.limit）。"
+    )
+    hand: list[CardView] = Field(default_factory=list)
+    jokers: list[CardView] = Field(default_factory=list)
+    consumables: list[CardView] = Field(default_factory=list)
+    pack: list[CardView] = Field(default_factory=list)
+    shop: list[ShopOfferView] = Field(default_factory=list)
+    blinds: dict[str, BlindView] = Field(default_factory=dict)
+    hand_levels: dict[str, int] = Field(default_factory=dict)
+
+    @classmethod
+    def from_raw(
+        cls, raw: RawGameState | Mapping[str, Any]
+    ) -> "StateView":
+        if not isinstance(raw, RawGameState):
+            raw = RawGameState.model_validate(raw)
+
+        # 真实 BalatroBot 的 blinds 键可能是 SMALL/BIG/BOSS，也可能是小写；
+        # 统一规范化为小写，保证 StateView.blinds 的键稳定。
+        blinds_by_lower = {k.lower(): v for k, v in raw.blinds.items()}
+        ordered_blinds: list[tuple[str, RawBlind]] = []
+        for key in ("small", "big", "boss"):
+            if key in blinds_by_lower:
+                ordered_blinds.append((key, blinds_by_lower[key]))
+        for key, value in raw.blinds.items():
+            lowered = key.lower()
+            if lowered not in {"small", "big", "boss"}:
+                ordered_blinds.append((lowered, value))
+
+        blind_views: dict[str, BlindView] = {}
+        for key, blind in ordered_blinds:
+            blind_views[key] = BlindView(
+                name=blind.name,
+                status=blind.status,
+                score=blind.score,
+                effect=_text(blind.effect),
+                tag_name=_text(blind.tag_name),
+                tag_effect=_text(blind.tag_effect),
+            )
+
+        state_name = raw.state
+        current_blind: str | None = None
+        if state_name in {"BLIND_SELECT", "SELECTING_HAND", "ROUND_EVAL", "GAME_OVER"}:
+            for key, blind in ordered_blinds:
+                if blind.status.upper() == "CURRENT":
+                    current_blind = key
+                    break
+            if current_blind is None and state_name == "BLIND_SELECT":
+                for key, blind in ordered_blinds:
+                    if blind.status.upper() == "SELECT":
+                        current_blind = key
+                        break
+            # 打赢盲注后，BalatroBot 会把状态从 CURRENT 改成 DEFEATED。
+            # 同一底注内早先击败的小盲/大盲也会保留 DEFEATED，因此结算界面
+            # 取进度最靠后的已击败盲注，才是刚打完的那一个。
+            if current_blind is None and state_name == "ROUND_EVAL":
+                for key, blind in reversed(ordered_blinds):
+                    if blind.status.upper() == "DEFEATED":
+                        current_blind = key
+                        break
+
+        blind_target: int | float | None = None
+        if current_blind is not None:
+            blind_target = blind_views[current_blind].score
+
+        hand_cards = raw.hand.cards if raw.hand is not None else []
+        joker_cards = raw.jokers.cards if raw.jokers is not None else []
+        consumable_cards = (
+            raw.consumables.cards if raw.consumables is not None else []
+        )
+        pack_cards = raw.pack.cards if raw.pack is not None else []
+
+        shop: list[ShopOfferView] = []
+        for unified_index, offer in enumerate(shop_offers(raw)):
+            card = offer.card
+            key = _text(card.key)
+            shop.append(
+                ShopOfferView(
+                    i=unified_index,
+                    kind=offer.kind,
+                    key=key,
+                    name=_text(card.label) or key,
+                    price=card.cost.buy,
+                    effect=_text(card.value.effect),
+                    **_modifier_fields(card),
+                    **_debuff_field(card),
+                )
+            )
+
+        hand_levels = {
+            name: info.level
+            for name, info in raw.hands.items()
+            if info.level > 1
+        }
+
+        return cls(
+            state=state_name,
+            round_num=raw.round_num,
+            ante_num=raw.ante_num,
+            money=raw.money,
+            deck=_text(raw.deck),
+            stake=_text(raw.stake),
+            won=True if raw.won else None,
+            current_blind=current_blind,  # type: ignore[arg-type]
+            blind_target=blind_target,
+            current_score=raw.round.chips,
+            hands_left=raw.round.hands_left,
+            discards_left=raw.round.discards_left,
+            reroll_cost=(
+                raw.round.reroll_cost if raw.round.reroll_cost > 0 else None
+            ),
+            joker_limit=(
+                raw.jokers.limit if raw.jokers is not None else None
+            ),
+            consumable_limit=(
+                raw.consumables.limit
+                if raw.consumables is not None
+                else None
+            ),
+            hand=[
+                _hand_card_view(index, card)
+                for index, card in enumerate(hand_cards)
+            ],
+            jokers=[
+                _owned_card_view(index, card)
+                for index, card in enumerate(joker_cards)
+            ],
+            consumables=[
+                _owned_card_view(index, card)
+                for index, card in enumerate(consumable_cards)
+            ],
+            pack=[
+                _pack_card_view(index, card)
+                for index, card in enumerate(pack_cards)
+            ],
+            shop=shop,
+            blinds=blind_views,
+            hand_levels=hand_levels,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        """输出可直接 JSON 序列化、省略空值字段的字典。"""
+        return self.model_dump(mode="json", exclude_none=True)
