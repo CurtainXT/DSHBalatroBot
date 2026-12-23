@@ -10,6 +10,8 @@
 ``SELECTING_HAND``，手牌与小丑牌刻意包含增强、版本、蜡封、动态效果数值，
 初始消耗牌中既有需要 ``card_indices`` 的 The Magician，也有不需要目标牌的
 The Hermit；商店中同时有普通卡、优惠券与可开包的卡包。
+另外实现 ``menu`` 与 ``start``：可将任意阶段切回主菜单，并在 MENU 按
+``start.lua`` 的枚举参数开始一局全新的 mock 对局。
 """
 
 from __future__ import annotations
@@ -172,27 +174,78 @@ _PACK_CONTENTS: dict[str, tuple[str, ...]] = {
     "p_spectral": ("c_aura", "c_deja_vu", "c_trance"),
 }
 
+START_DECK_ENUMS = (
+    "RED",
+    "BLUE",
+    "YELLOW",
+    "GREEN",
+    "BLACK",
+    "MAGIC",
+    "NEBULA",
+    "GHOST",
+    "ABANDONED",
+    "CHECKERED",
+    "ZODIAC",
+    "PAINTED",
+    "ANAGLYPH",
+    "PLASMA",
+    "ERRATIC",
+)
+START_STAKE_ENUMS = (
+    "WHITE",
+    "RED",
+    "GREEN",
+    "BLACK",
+    "BLUE",
+    "PURPLE",
+    "ORANGE",
+    "GOLD",
+)
+
 
 class MockRPC:
     """与 BalatroRPC 接口兼容的确定性内存后端。"""
 
     def __init__(self, seed: int | None = 0) -> None:
         self.seed = seed
-        self._rng = random.Random(seed)
         self._lock = asyncio.Lock()
+        self._reset_state(
+            phase="SELECTING_HAND",
+            round_num=1,
+            money=20,
+            deck_name="RED",
+            stake="WHITE",
+            seed_label="MOCK-001",
+            demo_loadout=True,
+        )
+
+    def _reset_state(
+        self,
+        *,
+        phase: str,
+        round_num: int,
+        money: int,
+        deck_name: str,
+        stake: str,
+        seed_label: str,
+        demo_loadout: bool,
+    ) -> None:
+        """重置为一局全新的内存状态；``menu``/``start`` 与初始化共用。"""
+
+        self._rng = random.Random(self.seed)
         self._next_id = 1
 
-        self.phase = "SELECTING_HAND"
-        self.round_num = 1
+        self.phase = phase
+        self.round_num = round_num
         self.ante_num = 1
-        self.money = 20
-        self.deck_name = "RED"
-        self.stake = "WHITE"
-        self.seed_label = "MOCK-001"
+        self.money = money
+        self.deck_name = deck_name
+        self.stake = stake
+        self.seed_label = seed_label
         self.won = False
         self.used_vouchers: dict[str, str] = {}
 
-        self.hands: dict[str, dict[str, Any]] = {}
+        self.hands = {}
         for name in _HAND_ORDER:
             chips, mult = _HAND_BASE[name]
             self.hands[name] = {
@@ -220,26 +273,42 @@ class MockRPC:
         self.pack_kind: str | None = None
         self._pack_choices_left = 0
 
-        self.hands_left = 4
+        self.hands_left = 4 if phase == "SELECTING_HAND" else 0
         self.hands_played = 0
-        self.discards_left = 3
+        self.discards_left = 3 if phase == "SELECTING_HAND" else 0
         self.discards_used = 0
         self.reroll_cost = 5
         self.chips = 0
 
         self.blinds = self._make_blinds(self.ante_num)
-        self.blinds["small"]["status"] = "CURRENT"
+        if phase == "SELECTING_HAND":
+            self.blinds["small"]["status"] = "CURRENT"
 
-        self.jokers = [
-            self._new_joker("j_joker"),
-            self._new_joker("j_blue_joker"),
-        ]
-        self.consumables = [
-            self._new_consumable("c_magician"),
-            self._new_consumable("c_hermit"),
-        ]
-        self._new_shop()
-        self._reset_round_deck()
+        if demo_loadout:
+            self.jokers = [
+                self._new_joker("j_joker"),
+                self._new_joker("j_blue_joker"),
+            ]
+            self.consumables = [
+                self._new_consumable("c_magician"),
+                self._new_consumable("c_hermit"),
+            ]
+            self._new_shop()
+        if phase == "SELECTING_HAND":
+            self._reset_round_deck()
+
+    def _enter_menu(self) -> None:
+        """切回主菜单对应的空白状态；保留当前 deck/stake 选择便于查看。"""
+
+        self._reset_state(
+            phase="MENU",
+            round_num=0,
+            money=0,
+            deck_name=self.deck_name,
+            stake=self.stake,
+            seed_label="MOCK-MENU",
+            demo_loadout=False,
+        )
 
     # ------------------------------------------------------------------
     # 构造卡牌与初始场景
@@ -828,6 +897,8 @@ class MockRPC:
         if blind_key is None:
             self._fail(method, "INVALID_STATE", "当前没有处于 SELECT 状态的盲注")
         self.blinds[blind_key]["status"] = "CURRENT"
+        # start.lua 的新局 round_num 从 0 开始；首次选盲注后与真机一致进入第 1 回合。
+        self.round_num = max(1, self.round_num)
         self.phase = "SELECTING_HAND"
         self.hands_left = 4
         self.hands_played = 0
@@ -1082,6 +1153,51 @@ class MockRPC:
         self.phase = "BLIND_SELECT"
         return self._snapshot()
 
+    def _rpc_menu(self, method: str, params: Mapping[str, Any]) -> dict[str, Any]:
+        self._no_params(method, params)
+        self._enter_menu()
+        return self._snapshot()
+
+    def _rpc_start(self, method: str, params: Mapping[str, Any]) -> dict[str, Any]:
+        self._require_state(method, {"MENU"})
+        self._only_keys(method, params, {"deck", "stake", "seed"})
+        if "deck" not in params:
+            self._fail(method, "BAD_REQUEST", "缺少必填参数: deck")
+        if "stake" not in params:
+            self._fail(method, "BAD_REQUEST", "缺少必填参数: stake")
+        deck = params["deck"]
+        stake = params["stake"]
+        seed = params.get("seed")
+        if not isinstance(deck, str) or deck not in START_DECK_ENUMS:
+            self._fail(
+                method,
+                "BAD_REQUEST",
+                "Invalid deck enum. Must be one of: "
+                + ", ".join(START_DECK_ENUMS)
+                + f". Got: {deck}",
+            )
+        if not isinstance(stake, str) or stake not in START_STAKE_ENUMS:
+            self._fail(
+                method,
+                "BAD_REQUEST",
+                "Invalid stake enum. Must be one of: "
+                + ", ".join(START_STAKE_ENUMS)
+                + f". Got: {stake}",
+            )
+        if seed is not None and not isinstance(seed, str):
+            self._fail(method, "BAD_REQUEST", "seed 必须是字符串")
+
+        self._reset_state(
+            phase="BLIND_SELECT",
+            round_num=0,
+            money=4,
+            deck_name=deck,
+            stake=stake,
+            seed_label=seed if seed is not None else "MOCK-001",
+            demo_loadout=False,
+        )
+        return self._snapshot()
+
     async def call(
         self, method: str, params: Mapping[str, Any] | None = None
     ) -> Any:
@@ -1105,6 +1221,10 @@ class MockRPC:
                     "info": {"title": "BalatroBot MockRPC", "version": "mock"},
                     "methods": [],
                 }
+            if method == "menu":
+                return self._rpc_menu(method, arguments)
+            if method == "start":
+                return self._rpc_start(method, arguments)
             if method == "play":
                 return self._rpc_play(method, arguments)
             if method == "discard":

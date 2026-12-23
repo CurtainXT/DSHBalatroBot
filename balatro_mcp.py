@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import sys
@@ -30,6 +31,36 @@ logger = logging.getLogger("balatrobot_mcp")
 
 MAX_SELECTED_CARDS = 5
 ACTIVE_STATES = {"SELECTING_HAND", "SHOP", "SMODS_BOOSTER_OPENED"}
+START_MENU_SETTLE_SECONDS = 0.5
+START_MENU_POLL_INTERVAL = 0.05
+START_MENU_TIMEOUT_SECONDS = 2.0
+START_DECK_ENUMS = (
+    "RED",
+    "BLUE",
+    "YELLOW",
+    "GREEN",
+    "BLACK",
+    "MAGIC",
+    "NEBULA",
+    "GHOST",
+    "ABANDONED",
+    "CHECKERED",
+    "ZODIAC",
+    "PAINTED",
+    "ANAGLYPH",
+    "PLASMA",
+    "ERRATIC",
+)
+START_STAKE_ENUMS = (
+    "WHITE",
+    "RED",
+    "GREEN",
+    "BLACK",
+    "BLUE",
+    "PURPLE",
+    "ORANGE",
+    "GOLD",
+)
 
 
 class ActionError(Exception):
@@ -144,6 +175,37 @@ async def _call_and_view(
     payload = await backend.call(method, params)
     _, view = _raw_and_view(payload)
     return view
+
+
+async def _wait_for_stable_menu(backend: RPCBackend) -> StateView:
+    """menu 后轮询至 MENU，等待约 0.5 秒缓冲并再次确认仍为 MENU。"""
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + START_MENU_TIMEOUT_SECONDS
+    last_state = "UNKNOWN"
+    while True:
+        _, view = await _fetch_state(backend)
+        last_state = view.state
+        if last_state == "MENU":
+            break
+        if loop.time() >= deadline:
+            raise ActionError(
+                "INVALID_STATE",
+                f"调用 menu 后等待 {START_MENU_TIMEOUT_SECONDS:.1f} 秒，"
+                f"gamestate 仍未进入 MENU（最后状态: {last_state}），未发送 start。",
+                hint="请先调用 get_state 确认游戏是否已回到主菜单，再重试 start_run。",
+            )
+        await asyncio.sleep(START_MENU_POLL_INTERVAL)
+
+    await asyncio.sleep(START_MENU_SETTLE_SECONDS)
+    _, stable_view = await _fetch_state(backend)
+    if stable_view.state != "MENU":
+        raise ActionError(
+            "INVALID_STATE",
+            f"等待主菜单缓冲后状态变为 {stable_view.state}，未发送 start。",
+            hint="请先调用 get_state 确认当前状态后重试 start_run。",
+        )
+    return stable_view
 
 
 def _range_hint(total: int) -> str:
@@ -273,7 +335,7 @@ def create_server(
     *,
     notes_path: str | os.PathLike[str] | None = None,
 ) -> FastMCP:
-    """组装并返回注册了 8 个工具的 FastMCP Server。"""
+    """组装并返回注册了 9 个工具的 FastMCP Server。"""
 
     rpc = backend if backend is not None else create_rpc()
     server = FastMCP(
@@ -282,6 +344,8 @@ def create_server(
             "Balatro 对局控制。先用 get_state 读取精简状态；所有列表索引均为 "
             "0-based。写操作会再次读取最新状态校验阶段/索引，成功后返回新状态。"
             "需要目标手牌的消耗牌或开包选项使用 shop_action 的 card_indices。"
+            "默认仅在 MENU 或 GAME_OVER 时可用 start_run 开新局；"
+            "对局进行中传 force=True 才会主动弃局重开。"
         ),
         strict_input_validation=True,
     )
@@ -575,6 +639,92 @@ def create_server(
             return {"ok": True, "count": len(notes), "notes": notes}
         except Exception as exc:  # noqa: BLE001
             return _handle_exception(exc, operation="read_run_notes")
+
+    @server.tool(
+        name="start_run",
+        description=(
+            "开始新一局。MENU 直接调用 RPC start；GAME_OVER 先调用 menu 返回主菜单，"
+            "轮询确认 MENU 并等待约 0.5 秒后再 start。其他对局状态默认拦截且不会发送"
+            "任何写 RPC；传 force=True 会先调用 menu 回到主菜单，确认 MENU 并等待"
+            "约 0.5 秒后再 start（主动弃局重开）。所有 deck/stake/seed 参数校验都在"
+            "读取 gamestate 和发送任何 RPC 之前完成。deck 可选值: RED/BLUE/"
+            "YELLOW/GREEN/BLACK/MAGIC/"
+            "NEBULA/GHOST/ABANDONED/CHECKERED/ZODIAC/PAINTED/ANAGLYPH/PLASMA/"
+            "ERRATIC。stake 可选值: WHITE/RED/GREEN/BLACK/BLUE/PURPLE/ORANGE/"
+            "GOLD。seed 为可选字符串，省略或 None 表示随机种子；空字符串或纯空白"
+            "会被拒绝。"
+        ),
+    )
+    async def start_run(
+        deck: str = "RED",
+        stake: str = "WHITE",
+        seed: str | None = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        try:
+            # 参数校验必须先于读取 gamestate 和发送任何写 RPC。
+            if not isinstance(deck, str) or deck not in START_DECK_ENUMS:
+                raise ActionError(
+                    "BAD_REQUEST",
+                    f"无效的 deck={deck!r}；可选值: {', '.join(START_DECK_ENUMS)}",
+                )
+            if not isinstance(stake, str) or stake not in START_STAKE_ENUMS:
+                raise ActionError(
+                    "BAD_REQUEST",
+                    f"无效的 stake={stake!r}；可选值: {', '.join(START_STAKE_ENUMS)}",
+                )
+            if seed is not None and not isinstance(seed, str):
+                raise ActionError(
+                    "BAD_REQUEST", "seed 必须是字符串或 None"
+                )
+            if isinstance(seed, str) and not seed.strip():
+                raise ActionError(
+                    "BAD_REQUEST",
+                    "seed 不能为空字符串或纯空白",
+                    hint="请省略 seed 或传 None 使用随机种子；本次未发送任何 RPC。",
+                )
+            if not isinstance(force, bool):
+                raise ActionError("BAD_REQUEST", "force 必须是布尔值")
+
+            params: dict[str, Any] = {"deck": deck, "stake": stake}
+            if seed is not None:
+                params["seed"] = seed
+
+            _, view = await _fetch_state(rpc)
+            if view.state == "MENU":
+                pass
+            elif view.state == "GAME_OVER" or force:
+                await _call_and_view(rpc, "menu")
+                await _wait_for_stable_menu(rpc)
+            else:
+                raise ActionError(
+                    "INVALID_STATE",
+                    f"当前状态 {view.state} 不能开新局；只有 MENU 或 GAME_OVER "
+                    "可以调用 start_run",
+                    hint=(
+                        "对局进行中不会自动重开；如确需放弃当前对局重开，"
+                        "请传 force=True，或先手动退出到主菜单。"
+                    ),
+                )
+            try:
+                new_view = await _call_and_view(rpc, "start", params)
+            except BalatroRPCError as exc:
+                if "viewed_back" in str(exc) and "start.lua" in str(exc):
+                    raise ActionError(
+                        "UPSTREAM_INCOMPATIBLE",
+                        "BalatroBot 的 start 端点仍因 G.GAME.viewed_back 为 nil "
+                        "失败；未重试 start。",
+                        hint=(
+                            "这是 Steamodded 主菜单与 BalatroBot start.lua 的兼容问题："
+                            "run_select_galdur 不初始化 viewed_back，并非单纯等待不足。"
+                            "需在 start.lua 中当 G.GAME.viewed_back 为空时先执行 "
+                            "G.GAME.viewed_back = Back(deck_data)，再重启游戏加载改动。"
+                        ),
+                    ) from exc
+                raise
+            return _state_response(new_view)
+        except Exception as exc:  # noqa: BLE001
+            return _handle_exception(exc, operation="start_run")
 
     return server
 

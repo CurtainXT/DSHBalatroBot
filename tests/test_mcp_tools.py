@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -11,7 +12,9 @@ from fastmcp import Client
 from fastmcp.client.transports import PythonStdioTransport
 from fastmcp.exceptions import ToolError
 
+import balatro_mcp
 from balatro_mcp import create_server
+from balatro_rpc import RPCServerError
 from mock_rpc import MockRPC
 
 
@@ -25,8 +28,16 @@ EXPECTED_TOOL_NAMES = {
     "shop_action",
     "save_run_note",
     "read_run_notes",
+    "start_run",
 }
 UTC_SECOND_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+ACTIVE_GAME_PHASES = (
+    "BLIND_SELECT",
+    "SELECTING_HAND",
+    "ROUND_EVAL",
+    "SHOP",
+    "SMODS_BOOSTER_OPENED",
+)
 
 
 class RecordingBackend:
@@ -51,6 +62,59 @@ class RecordingBackend:
             for method, params in self.calls
             if method != "gamestate"
         ]
+
+
+class SlowMenuBackend(RecordingBackend):
+    """menu 返回后先给出若干过期状态，验证 start_run 会轮询直到 MENU。"""
+
+    def __init__(
+        self, stale_reads: int = 1, initial_phase: str = "GAME_OVER"
+    ) -> None:
+        super().__init__()
+        self.inner.phase = initial_phase
+        self._stale_reads = 0
+        self._stale_reads_after_menu = stale_reads
+
+    async def call(
+        self, method: str, params: dict[str, Any] | None = None
+    ) -> Any:
+        if method == "menu":
+            result = await super().call(method, params)
+            self._stale_reads = self._stale_reads_after_menu
+            return result
+        if method == "gamestate" and self._stale_reads > 0:
+            self._stale_reads -= 1
+            self.calls.append((method, None))
+            payload = await self.inner.call(method, params)
+            payload["state"] = "ROUND_EVAL"
+            return payload
+        return await super().call(method, params)
+
+
+class ViewedBackErrorBackend(RecordingBackend):
+    """模拟未打补丁的 BalatroBot start.lua 在 GAME_OVER→menu 后仍报 nil。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.inner.phase = "GAME_OVER"
+
+    async def call(
+        self, method: str, params: dict[str, Any] | None = None
+    ) -> Any:
+        if method == "start":
+            self.calls.append(
+                (method, dict(params) if params is not None else None)
+            )
+            raise RPCServerError(
+                "BalatroBot 拒绝了 start: [SMODS balatrobot "
+                '"src/lua/endpoints/start.lua"]:116: attempt to index field '
+                "'viewed_back' (a nil value)",
+                code="INTERNAL_ERROR",
+                rpc_code=-32000,
+                data={"name": "INTERNAL_ERROR"},
+                hint="BalatroBot 服务端返回内部错误。",
+            )
+        return await super().call(method, params)
 
 
 @pytest.fixture(autouse=True)
@@ -102,6 +166,7 @@ async def _assert_blocked(
     expected_code: str = "BAD_REQUEST",
     message_part: str | None = None,
     hint_part: str | None = None,
+    expect_no_rpc: bool = False,
 ) -> dict[str, Any]:
     """断言工具在本地校验阶段拒绝操作，且没有发出任何写 RPC。"""
 
@@ -113,14 +178,22 @@ async def _assert_blocked(
     if hint_part is not None:
         assert hint_part in error.get("hint", ""), error
     assert backend.writes() == [], f"{name}({arguments}) 不应发出写 RPC: {backend.calls!r}"
-    assert backend.calls, "游戏工具在作出校验结论前应先读取 gamestate"
-    assert all(method == "gamestate" for method, _ in backend.calls), (
-        f"{name}({arguments}) 只应读取 gamestate: {backend.calls!r}"
-    )
+    if expect_no_rpc:
+        assert backend.calls == [], (
+            f"{name}({arguments}) 在参数校验阶段不应发出任何 RPC: {backend.calls!r}"
+        )
+    else:
+        assert backend.calls, "游戏工具在作出校验结论前应先读取 gamestate"
+        assert all(method == "gamestate" for method, _ in backend.calls), (
+            f"{name}({arguments}) 只应读取 gamestate: {backend.calls!r}"
+        )
     return error
 
 
 def test_full_mock_game_loop_and_notes(isolated_memory: Path) -> None:
+    root_memory = PROJECT_ROOT / "memory.json"
+    root_before = root_memory.read_bytes() if root_memory.exists() else None
+
     async def scenario() -> None:
         backend = RecordingBackend()
         server = create_server(backend)
@@ -516,9 +589,11 @@ def test_full_mock_game_loop_and_notes(isolated_memory: Path) -> None:
             assert backend.calls == []
 
     asyncio.run(scenario())
-    # 测试笔记写入的是 tmp_path，不应产生项目根目录的 memory.json。
+    # 测试笔记只应写入 tmp_path；真实对局可能在根目录留有 memory.json，
+    # 因此这里比较前后内容，测试不得新建、改动或删除该文件。
     assert isolated_memory.exists()
-    assert not (PROJECT_ROOT / "memory.json").exists()
+    root_after = root_memory.read_bytes() if root_memory.exists() else None
+    assert root_after == root_before, "测试不应改动项目根目录的 memory.json"
 
 
 def test_reorder_jokers_valid_and_zero_joker_guard() -> None:
@@ -630,6 +705,10 @@ def test_invalid_joker_permutation_is_rejected_without_writes(
             "shop_action", {"action": "buy", "target_index": "0"}, id="string-target"
         ),
         pytest.param("reorder_jokers", {"order": [0, "1"]}, id="string-order"),
+        pytest.param("start_run", {"seed": 123}, id="start-seed-int"),
+        pytest.param("start_run", {"deck": 1}, id="start-deck-int"),
+        pytest.param("start_run", {"force": "yes"}, id="start-force-str"),
+        pytest.param("start_run", {"force": 1}, id="start-force-int"),
     ],
 )
 def test_strict_input_validation_rejects_wrong_types_before_rpc(
@@ -832,9 +911,451 @@ def test_sell_without_jokers_maps_to_consumables_and_blocks_out_of_range() -> No
     asyncio.run(scenario())
 
 
+def test_start_run_from_menu_creates_fresh_run_and_is_playable() -> None:
+    async def scenario() -> None:
+        backend = RecordingBackend()
+        server = create_server(backend)
+
+        async with Client(server) as client:
+            # 先把 Mock 从默认的 SELECTING_HAND 切到 MENU，再通过 MCP 工具开局。
+            await backend.inner.call("menu")
+            backend.clear()
+
+            state = await _ok_state(client, "start_run")
+            assert backend.calls == [
+                ("gamestate", None),
+                ("start", {"deck": "RED", "stake": "WHITE"}),
+            ]
+            assert state["state"] == "BLIND_SELECT"
+            assert state["round_num"] == 0
+            assert state["ante_num"] == 1
+            assert state["money"] == 4
+            assert state["deck"] == "RED"
+            assert state["stake"] == "WHITE"
+            assert state["current_blind"] == "small"
+            assert state["blind_target"] == 300
+            assert state["jokers"] == []
+            assert state["consumables"] == []
+            assert state["hand"] == []
+            assert (await backend.inner.call("gamestate"))["seed"] == "MOCK-001"
+
+            # 新开局应可直接继续进入盲注并开始选牌阶段。
+            state = await _ok_state(client, "select_blind", {"action": "play"})
+            assert state["state"] == "SELECTING_HAND"
+            assert state["round_num"] == 1
+            assert len(state["hand"]) == 8
+
+            menu_state = await backend.inner.call("menu")
+            assert menu_state["state"] == "MENU"
+            backend.clear()
+
+            state = await _ok_state(
+                client,
+                "start_run",
+                {"deck": "BLUE", "stake": "RED", "seed": "SEED-42"},
+            )
+            assert backend.calls == [
+                ("gamestate", None),
+                (
+                    "start",
+                    {"deck": "BLUE", "stake": "RED", "seed": "SEED-42"},
+                ),
+            ]
+            assert state["state"] == "BLIND_SELECT"
+            assert state["round_num"] == 0
+            assert state["money"] == 4
+            assert state["deck"] == "BLUE"
+            assert state["stake"] == "RED"
+            assert state["current_blind"] == "small"
+            assert state["blind_target"] == 300
+            assert state["jokers"] == []
+            assert state["consumables"] == []
+            assert state["hand"] == []
+            assert (await backend.inner.call("gamestate"))["seed"] == "SEED-42"
+
+    asyncio.run(scenario())
+
+
+def test_start_run_from_game_over_returns_to_menu_then_starts() -> None:
+    async def scenario() -> None:
+        backend = RecordingBackend()
+        backend.inner.phase = "GAME_OVER"
+        server = create_server(backend)
+
+        async with Client(server) as client:
+            started_at = time.monotonic()
+            state = await _ok_state(
+                client,
+                "start_run",
+                {"deck": "ABANDONED", "stake": "GOLD", "seed": "OVER-1"},
+            )
+            elapsed = time.monotonic() - started_at
+            assert elapsed >= 0.45, "GAME_OVER→menu 后应先等待约 0.5 秒再 start"
+            assert backend.calls == [
+                ("gamestate", None),
+                ("menu", None),
+                ("gamestate", None),
+                ("gamestate", None),
+                (
+                    "start",
+                    {"deck": "ABANDONED", "stake": "GOLD", "seed": "OVER-1"},
+                ),
+            ]
+            assert state["state"] == "BLIND_SELECT"
+            assert state["round_num"] == 0
+            assert state["ante_num"] == 1
+            assert state["money"] == 4
+            assert state["deck"] == "ABANDONED"
+            assert state["stake"] == "GOLD"
+            assert state["current_blind"] == "small"
+            assert state["blind_target"] == 300
+            assert state["jokers"] == []
+            assert state["consumables"] == []
+            assert state["hand"] == []
+            assert (await backend.inner.call("gamestate"))["seed"] == "OVER-1"
+
+    asyncio.run(scenario())
+
+
+def test_start_run_from_game_over_polls_until_gamestate_reaches_menu() -> None:
+    async def scenario() -> None:
+        backend = SlowMenuBackend(stale_reads=1)
+        server = create_server(backend)
+
+        async with Client(server) as client:
+            state = await _ok_state(
+                client,
+                "start_run",
+                {"deck": "BLUE", "stake": "RED"},
+            )
+            assert state["state"] == "BLIND_SELECT"
+            assert state["deck"] == "BLUE"
+            assert state["stake"] == "RED"
+            assert backend.calls == [
+                ("gamestate", None),
+                ("menu", None),
+                ("gamestate", None),
+                ("gamestate", None),
+                ("gamestate", None),
+                ("start", {"deck": "BLUE", "stake": "RED"}),
+            ]
+
+    asyncio.run(scenario())
+
+
+def test_start_run_game_over_menu_timeout_does_not_send_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def scenario() -> None:
+        monkeypatch.setattr(balatro_mcp, "START_MENU_TIMEOUT_SECONDS", 0.03)
+        monkeypatch.setattr(balatro_mcp, "START_MENU_POLL_INTERVAL", 0.005)
+        monkeypatch.setattr(balatro_mcp, "START_MENU_SETTLE_SECONDS", 0.01)
+        backend = SlowMenuBackend(stale_reads=10_000)
+        server = create_server(backend)
+
+        async with Client(server) as client:
+            error = await _error_payload(client, "start_run", {})
+            assert error["code"] == "INVALID_STATE"
+            assert "仍未进入 MENU" in error["message"]
+            methods = [method for method, _ in backend.calls]
+            assert methods[:2] == ["gamestate", "menu"]
+            assert "start" not in methods
+
+    asyncio.run(scenario())
+
+
+def test_start_run_viewed_back_lua_error_returns_diagnostic() -> None:
+    async def scenario() -> None:
+        backend = ViewedBackErrorBackend()
+        server = create_server(backend)
+
+        async with Client(server) as client:
+            error = await _error_payload(client, "start_run", {"deck": "BLUE"})
+            assert error["code"] == "UPSTREAM_INCOMPATIBLE"
+            assert "viewed_back" in error["message"]
+            hint = error.get("hint", "")
+            assert "start.lua" in hint
+            assert "Back(deck_data)" in hint
+            assert "重启" in hint
+            assert [method for method, _ in backend.calls] == [
+                "gamestate",
+                "menu",
+                "gamestate",
+                "gamestate",
+                "start",
+            ]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("phase", ACTIVE_GAME_PHASES)
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        pytest.param({}, id="default-force"),
+        pytest.param({"force": False}, id="explicit-false"),
+    ],
+)
+def test_start_run_rejects_active_game_phases_without_writes(
+    phase: str, arguments: dict[str, Any]
+) -> None:
+    async def scenario() -> None:
+        backend = RecordingBackend()
+        backend.inner.phase = phase
+        server = create_server(backend)
+
+        async with Client(server) as client:
+            error = await _assert_blocked(
+                client,
+                backend,
+                "start_run",
+                arguments,
+                expected_code="INVALID_STATE",
+                message_part="不能开新局",
+            )
+            assert "force=True" in error.get("hint", "")
+            assert "手动退出到主菜单" in error.get("hint", "")
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("phase", "arguments", "message_part"),
+    [
+        pytest.param("MENU", {"deck": "red"}, "deck", id="menu-deck-lowercase"),
+        pytest.param("MENU", {"deck": "PANEL"}, "deck", id="menu-deck-unknown"),
+        pytest.param("MENU", {"stake": "gold"}, "stake", id="menu-stake-lowercase"),
+        pytest.param("MENU", {"stake": "PLATINUM"}, "stake", id="menu-stake-unknown"),
+        pytest.param("MENU", {"seed": ""}, "seed", id="menu-seed-empty"),
+        pytest.param(
+            "MENU", {"seed": " \t\n "}, "seed", id="menu-seed-whitespace"
+        ),
+        pytest.param(
+            "GAME_OVER", {"seed": ""}, "seed", id="game-over-seed-empty"
+        ),
+        pytest.param(
+            "SHOP", {"force": True, "deck": "red"}, "deck", id="force-deck-lowercase"
+        ),
+        pytest.param(
+            "SHOP", {"force": True, "deck": "PANEL"}, "deck", id="force-deck-unknown"
+        ),
+        pytest.param(
+            "SHOP",
+            {"force": True, "stake": "PLATINUM"},
+            "stake",
+            id="force-stake-unknown",
+        ),
+        pytest.param(
+            "SHOP", {"force": True, "seed": ""}, "seed", id="force-seed-empty"
+        ),
+        pytest.param(
+            "ROUND_EVAL",
+            {"force": True, "seed": "\t \n"},
+            "seed",
+            id="force-seed-whitespace",
+        ),
+    ],
+)
+def test_start_run_invalid_arguments_are_rejected_before_any_rpc(
+    phase: str, arguments: dict[str, Any], message_part: str
+) -> None:
+    async def scenario() -> None:
+        backend = RecordingBackend()
+        if phase == "MENU":
+            await backend.inner.call("menu")
+        else:
+            backend.inner.phase = phase
+        backend.clear()
+        server = create_server(backend)
+
+        async with Client(server) as client:
+            error = await _assert_blocked(
+                client,
+                backend,
+                "start_run",
+                arguments,
+                expected_code="BAD_REQUEST",
+                message_part=message_part,
+                expect_no_rpc=True,
+            )
+            if message_part == "seed":
+                assert "随机种子" in error.get("hint", "")
+
+    asyncio.run(scenario())
+
+
+def test_start_run_validation_precedes_menu_in_game_over() -> None:
+    async def scenario() -> None:
+        backend = RecordingBackend()
+        backend.inner.phase = "GAME_OVER"
+        server = create_server(backend)
+
+        async with Client(server) as client:
+            await _assert_blocked(
+                client,
+                backend,
+                "start_run",
+                {"stake": "PLATINUM"},
+                expected_code="BAD_REQUEST",
+                message_part="stake",
+                expect_no_rpc=True,
+            )
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("phase", ACTIVE_GAME_PHASES)
+def test_mock_menu_resets_any_active_phase_to_menu(phase: str) -> None:
+    async def scenario() -> None:
+        rpc = MockRPC(seed=0)
+        rpc.phase = phase
+        rpc.money = 42
+        rpc.round_num = 3
+        rpc.ante_num = 2
+        rpc.chips = 123
+
+        state = await rpc.call("menu")
+        assert state["state"] == "MENU"
+        assert state["round_num"] == 0
+        assert state["money"] == 0
+        for key in ("hand", "jokers", "consumables", "shop", "pack"):
+            area = state.get(key, [])
+            cards = area.get("cards", []) if isinstance(area, dict) else area
+            assert cards == [], f"menu 后 {key} 未清空: {area!r}"
+
+        # menu 在 MENU 也应是幂等的，仍返回 MENU。
+        assert (await rpc.call("menu"))["state"] == "MENU"
+
+    asyncio.run(scenario())
+
+
+def test_start_run_force_from_menu_still_starts_directly() -> None:
+    async def scenario() -> None:
+        backend = RecordingBackend()
+        await backend.inner.call("menu")
+        backend.clear()
+        server = create_server(backend)
+
+        async with Client(server) as client:
+            state = await _ok_state(
+                client,
+                "start_run",
+                {"deck": "YELLOW", "force": True},
+            )
+            assert backend.calls == [
+                ("gamestate", None),
+                ("start", {"deck": "YELLOW", "stake": "WHITE"}),
+            ]
+            assert state["state"] == "BLIND_SELECT"
+            assert state["deck"] == "YELLOW"
+            assert state["stake"] == "WHITE"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("phase", ACTIVE_GAME_PHASES)
+def test_start_run_force_restarts_from_active_phase(phase: str) -> None:
+    async def scenario() -> None:
+        backend = RecordingBackend()
+        backend.inner.phase = phase
+        backend.clear()
+        server = create_server(backend)
+
+        async with Client(server) as client:
+            started_at = time.monotonic()
+            state = await _ok_state(
+                client,
+                "start_run",
+                {
+                    "deck": "BLUE",
+                    "stake": "RED",
+                    "seed": "FORCE-1",
+                    "force": True,
+                },
+            )
+            elapsed = time.monotonic() - started_at
+            assert elapsed >= 0.45, "force 重开也应等待主菜单稳定约 0.5 秒"
+            assert backend.calls == [
+                ("gamestate", None),
+                ("menu", None),
+                ("gamestate", None),
+                ("gamestate", None),
+                (
+                    "start",
+                    {"deck": "BLUE", "stake": "RED", "seed": "FORCE-1"},
+                ),
+            ]
+            assert state["state"] == "BLIND_SELECT"
+            assert state["round_num"] == 0
+            assert state["ante_num"] == 1
+            assert state["money"] == 4
+            assert state["deck"] == "BLUE"
+            assert state["stake"] == "RED"
+            assert state["current_blind"] == "small"
+            assert state["blind_target"] == 300
+            assert state["jokers"] == []
+            assert state["consumables"] == []
+            assert state["hand"] == []
+            assert (await backend.inner.call("gamestate"))["seed"] == "FORCE-1"
+
+    asyncio.run(scenario())
+
+
+def test_start_run_force_from_active_phase_polls_until_menu() -> None:
+    async def scenario() -> None:
+        backend = SlowMenuBackend(stale_reads=2, initial_phase="SHOP")
+        server = create_server(backend)
+
+        async with Client(server) as client:
+            state = await _ok_state(
+                client,
+                "start_run",
+                {"force": True, "deck": "MAGIC"},
+            )
+            assert state["state"] == "BLIND_SELECT"
+            assert state["deck"] == "MAGIC"
+            assert backend.calls == [
+                ("gamestate", None),
+                ("menu", None),
+                ("gamestate", None),
+                ("gamestate", None),
+                ("gamestate", None),
+                ("gamestate", None),
+                ("start", {"deck": "MAGIC", "stake": "WHITE"}),
+            ]
+
+    asyncio.run(scenario())
+
+
+def test_start_run_force_menu_timeout_does_not_send_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def scenario() -> None:
+        monkeypatch.setattr(balatro_mcp, "START_MENU_TIMEOUT_SECONDS", 0.03)
+        monkeypatch.setattr(balatro_mcp, "START_MENU_POLL_INTERVAL", 0.005)
+        monkeypatch.setattr(balatro_mcp, "START_MENU_SETTLE_SECONDS", 0.01)
+        backend = SlowMenuBackend(stale_reads=10_000, initial_phase="SHOP")
+        server = create_server(backend)
+
+        async with Client(server) as client:
+            error = await _error_payload(
+                client, "start_run", {"force": True}
+            )
+            assert error["code"] == "INVALID_STATE"
+            assert "仍未进入 MENU" in error["message"]
+            methods = [method for method, _ in backend.calls]
+            assert methods[:2] == ["gamestate", "menu"]
+            assert "start" not in methods
+
+    asyncio.run(scenario())
+
+
 def test_stdio_subprocess_lists_all_tools_and_calls_get_state(
     isolated_memory: Path,
 ) -> None:
+    root_memory = PROJECT_ROOT / "memory.json"
+    root_before = root_memory.read_bytes() if root_memory.exists() else None
+
     async def scenario() -> None:
         transport = PythonStdioTransport(
             script_path=str(PROJECT_ROOT / "balatro_mcp.py"),
@@ -849,7 +1370,14 @@ def test_stdio_subprocess_lists_all_tools_and_calls_get_state(
             tools = await client.list_tools()
             tool_names = {tool.name for tool in tools}
             assert tool_names == EXPECTED_TOOL_NAMES
-            assert len(tools) == 8
+            assert len(tools) == 9
+
+            start_run_tool = next(tool for tool in tools if tool.name == "start_run")
+            start_run_schema = start_run_tool.input_schema
+            assert start_run_schema["properties"]["deck"]["default"] == "RED"
+            assert start_run_schema["properties"]["stake"]["default"] == "WHITE"
+            assert "seed" in start_run_schema["properties"]
+            assert start_run_schema["properties"]["force"]["default"] is False
 
             result = await client.call_tool("get_state", {})
             payload = result.structured_content
@@ -863,6 +1391,7 @@ def test_stdio_subprocess_lists_all_tools_and_calls_get_state(
             assert state["consumable_limit"] == 2
             assert len(state["hand"]) == 8
 
-        assert not (PROJECT_ROOT / "memory.json").exists()
-
     asyncio.run(scenario())
+
+    root_after = root_memory.read_bytes() if root_memory.exists() else None
+    assert root_after == root_before, "stdio 测试不应改动项目根目录的 memory.json"
