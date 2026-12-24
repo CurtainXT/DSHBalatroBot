@@ -161,6 +161,23 @@ def test_state_view_exposes_joker_and_consumable_limits() -> None:
     assert "consumable_limit" not in missing.to_dict()
 
 
+def test_state_view_exposes_deck_size_from_cards_count() -> None:
+    raw = RawGameState.model_validate(
+        {
+            "state": "SELECTING_HAND",
+            "cards": {"count": 44, "limit": 0, "cards": []},
+        }
+    )
+
+    view = StateView.from_raw(raw)
+    assert view.deck_size == 44
+    assert view.to_dict()["deck_size"] == 44
+
+    missing = StateView.from_raw(RawGameState(state="SELECTING_HAND"))
+    assert missing.deck_size is None
+    assert "deck_size" not in missing.to_dict()
+
+
 def test_shop_card_offer_exposes_rank_and_suit() -> None:
     raw = RawGameState.model_validate(
         {

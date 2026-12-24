@@ -25,7 +25,8 @@ balatro_mcp.py ── RPCBackend.call(method, params) ──┬─ MOCK_MODE 开
 | `balatro_mcp.py` | `FastMCP` 服务与 10 个工具；`main()` 以 stdio 启动。多数写工具先读取最新 `gamestate`，再在本地校验阶段、索引、排列或卡包选项；`start_run` 先校验 `deck`/`stake`/`seed`/`force`，再读取最新状态，并支持 `force=True` 主动弃局重开。所有业务错误、RPC 错误和笔记错误都会转成统一的结果信封。 |
 | `balatro_rpc.py` | 基于 `httpx` 的异步 JSON-RPC 2.0 客户端 `BalatroRPC`；负责超时、读操作重试、连接前写重试、错误分类，以及 `health()` / `gamestate()`。`create_rpc()` 根据 `MOCK_MODE` 选择真实客户端或 `MockRPC`。 |
 | `mock_rpc.py` | 离线 `MockRPC`：用与真实后端相同的 `call(method, params)` 接口模拟选盲注、出牌、弃牌、结算、商店、优惠券、重掷、开包、消耗牌和 Boss 限制等流程。用于联调和自动化测试，不是完整的 Balatro 规则引擎。 |
-| `models.py` | 宽松兼容 BalatroBot 返回的原始 `gamestate`（`RawGameState` 等），并投影成供决策使用的精简 `StateView`；提供 `shop_offers()` 统一商店候选列表与索引。 |
+| `models.py` | 宽松兼容 BalatroBot 返回的原始 `gamestate`（`RawGameState` 等），并投影成供决策使用的精简 `StateView`；提供 `shop_offers()` 统一商店候选列表与索引，并结合 `joker_data.py` 输出小丑稀有度与 `alerts` 提醒。 |
+| `joker_data.py` | 从本机 `Balatro.exe` 内嵌 `game.lua` 的 `P_CENTERS` 只读解析得到的 150 张小丑静态稀有度字典 `JOKER_RARITIES`（Common / Uncommon / Rare / Legendary），以及 `XMULT_JOKERS`、`PLUS_MULT_JOKERS`、`POSITION_SENSITIVE_JOKERS` 轻量分类集合。 |
 | `run_notes.py` | 跨局笔记持久化：默认写项目根目录的 `memory.json`；追加带 UTC 时间戳的记录，单条笔记最长 4000 字符，使用进程内锁与同目录临时文件原子替换；读到损坏文件只报错、不会覆盖。 |
 | `tests/` | `pytest` 自动化测试（模型、笔记、RPC 客户端、MCP 工具与 stdio 冒烟）。 |
 | `pyproject.toml` | 项目元数据、依赖和 pytest 配置。 |
@@ -148,7 +149,7 @@ $env:BALATROBOT_URL = "http://127.0.0.1:12346"  # 可选，默认即此值
 .\.venv\Scripts\python.exe -m pytest -v
 ```
 
-当前基线为 **141 个测试全部通过**：`tests/test_models.py`（15）、`tests/test_run_notes.py`（12）、`tests/test_rpc_client.py`（21）、`tests/test_mcp_tools.py`（93）。测试用 `tmp_path` 隔离 `BALATRO_MEMORY_PATH`；若根目录已有真实对局的 `memory.json`，测试会断言其前后字节不变，不会新建、修改或删除该文件。
+当前基线为 **175 个测试全部通过**：`tests/test_models.py`（16）、`tests/test_jokers.py`（33）、`tests/test_run_notes.py`（12）、`tests/test_rpc_client.py`（21）、`tests/test_mcp_tools.py`（93）。测试用 `tmp_path` 隔离 `BALATRO_MEMORY_PATH`；若根目录已有真实对局的 `memory.json`，测试会断言其前后字节不变，不会新建、修改或删除该文件。
 
 **Windows / 沙箱注意：** `tests/test_mcp_tools.py` 中的 stdio 冒烟测试会用 `PythonStdioTransport` 实际拉起一个 Python 子进程并建立 stdio 管道。在 DSH 等受限沙箱中运行时，需要允许创建子进程/管道的权限（本仓库验收时以 `danger-full-access` 运行全量测试）；否则该用例可能因 `WinError 5`（拒绝访问）失败。普通 Windows 终端不受此限制。
 
@@ -181,6 +182,7 @@ $env:BALATROBOT_URL = "http://127.0.0.1:12346"  # 可选，默认即此值
 | --- | --- |
 | `state` | 当前阶段，如 `BLIND_SELECT`、`SELECTING_HAND`、`ROUND_EVAL`、`SHOP`、`SMODS_BOOSTER_OPENED`、`GAME_OVER`。 |
 | `round_num`、`ante_num`、`money`、`deck`、`stake`、`won` | 回合号、底注号、金钱、牌组、赌注、是否已获胜。 |
+| `deck_size` | 当前牌堆张数，取自 `raw.cards.count`（BalatroBot 的 `cards` 只统计尚未摸到的牌，不含手牌与弃牌区）；`raw.cards` 不存在时省略。 |
 | `current_blind`、`blind_target` | 当前/正在选择的盲注（`small` / `big` / `boss`）及其目标分；`ROUND_EVAL` 时指向刚击败的盲注。 |
 | `current_score`、`hands_left`、`discards_left`、`reroll_cost` | 当前盲注已得分、剩余出牌/弃牌次数、当前重掷费用。 |
 | `joker_limit`、`consumable_limit` | 小丑牌与消耗牌的槽位上限，用来判断还能否购买。 |
@@ -188,8 +190,9 @@ $env:BALATROBOT_URL = "http://127.0.0.1:12346"  # 可选，默认即此值
 | `shop` | 统一商店候选列表：**卡牌 → 优惠券 → 卡包**，每项带 `kind`（`card` / `voucher` / `pack`）、`price`、`key`、名称等；只用于 `buy` 的 `target_index`。 |
 | `blinds` | 始终包含 `small` / `big` / `boss` 三个键；每项有 `name`、`status`、`score`、`effect`、`tag_name`、`tag_effect`。Boss 的名称与效果描述在这里。 |
 | `hand_levels` | 已升级牌型（等级 > 1）的等级；未列出的牌型为 1 级。 |
+| `alerts` | 可选的单行提醒列表；没有提醒时省略。命中以下条件时给出：小丑站位（`+Mult` 在左、`×Mult` 在右；Blueprint 别放最右；Ceremonial Dagger 右侧不留小丑）、持有或商店出现棒球卡时的当前罕见小丑数量、进入 Boss 盲注前的名称与效果、SHOP 且 `money > 45` 的资金提醒。行动前优先处理。 |
 
-手牌项包含 `i`、`key`、`rank`、`suit`、`enhancement`、`edition`、`seal`、`debuff` 等；小丑牌/消耗牌包含 `i`、`key`、`name`、`effect`、`sell` 等。
+手牌项包含 `i`、`key`、`rank`、`suit`、`enhancement`、`edition`、`seal`、`debuff` 等；小丑牌/消耗牌包含 `i`、`key`、`name`、`effect`、`sell` 等。小丑牌项目还会输出 `rarity`（`Common` / `Uncommon` / `Rare` / `Legendary`，来自 `joker_data.JOKER_RARITIES`）；普通扑克牌、消耗牌、优惠券等非小丑牌不输出 `rarity`。
 
 ### 5.3 工具一览
 

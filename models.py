@@ -11,6 +11,13 @@ from typing import Any, Literal, Mapping, NamedTuple
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from joker_data import (
+    JOKER_RARITIES,
+    PLUS_MULT_JOKERS,
+    XMULT_JOKERS,
+    JokerRarity,
+)
+
 
 def _text(value: str | None) -> str | None:
     """把空白字符串规范为 None，其余字符串仅去除首尾空白。"""
@@ -99,6 +106,15 @@ class RawArea(BaseModel):
         if value is None or (isinstance(value, dict) and not value):
             return []
         return value
+
+
+def _joker_rarity(key: str | None, card_set: str) -> JokerRarity | None:
+    """只对 Joker 返回静态稀有度；普通扑克牌、消耗牌、优惠券等返回 None。"""
+    if key is None:
+        return None
+    if not (key.startswith("j_") or card_set.strip().upper() == "JOKER"):
+        return None
+    return JOKER_RARITIES.get(key)
 
 
 class RawRound(BaseModel):
@@ -241,6 +257,9 @@ class CardView(BaseModel):
     enhancement: str | None = None
     edition: str | None = None
     seal: str | None = None
+    rarity: Literal["Common", "Uncommon", "Rare", "Legendary"] | None = Field(
+        default=None, description="小丑牌稀有度；仅小丑牌输出，其余卡牌省略。"
+    )
     eternal: bool | None = None
     perishable: int | None = Field(
         default=None, description="易腐：仅剩的正整数回合数。"
@@ -267,6 +286,77 @@ class BlindView(BaseModel):
     effect: str | None = None
     tag_name: str | None = None
     tag_effect: str | None = None
+
+
+_POSITION_ALERT_STATES = frozenset(
+    {"SELECTING_HAND", "SHOP", "SMODS_BOOSTER_OPENED"}
+)
+
+
+def _build_alerts(
+    *,
+    state_name: str,
+    money: int,
+    current_blind: str | None,
+    jokers: list[CardView],
+    shop: list[ShopOfferView],
+    blinds: dict[str, BlindView],
+) -> list[str]:
+    """生成一行动作提醒；没有命中项时调用方会把空列表转为 None。"""
+    alerts: list[str] = []
+
+    # 1) 小丑站位（与 +Mult / xMult 计分顺序相关，仅提示、不阻止动作）。
+    if state_name in _POSITION_ALERT_STATES and len(jokers) >= 2:
+        xmult_seen = False
+        order_inverted = False
+        for joker in jokers:
+            is_xmult = (joker.key or "") in XMULT_JOKERS or (
+                joker.edition is not None
+                and joker.edition.upper() == "POLYCHROME"
+            )
+            if xmult_seen and (joker.key or "") in PLUS_MULT_JOKERS:
+                order_inverted = True
+                break
+            if is_xmult:
+                xmult_seen = True
+        if order_inverted:
+            alerts.append(
+                "小丑站位: ×Mult(xMult) 在 +Mult 左侧，请调整为 +Mult 在左、×Mult 在右"
+            )
+        if jokers[-1].key == "j_blueprint":
+            alerts.append(
+                "小丑站位: j_blueprint(Blueprint) 在最右侧，右边没有可复制的小丑，请调整位置"
+            )
+        if any(joker.key == "j_ceremonial" for joker in jokers[:-1]):
+            alerts.append(
+                "小丑站位: j_ceremonial(Ceremonial Dagger) 右侧有小丑，进入盲注前会吃掉它，请调整位置"
+            )
+
+    # 2) 棒球卡：持有或待购时都提示当前场上（已持有）的 Uncommon 小丑数量。
+    has_baseball = any(joker.key == "j_baseball" for joker in jokers) or any(
+        offer.key == "j_baseball" for offer in shop
+    )
+    if has_baseball:
+        uncommon_count = sum(
+            1 for joker in jokers if joker.rarity == "Uncommon"
+        )
+        alerts.append(f"棒球卡: 当前罕见小丑: {uncommon_count} 张")
+
+    # 3) 进入 Boss 盲注前把名称与效果压成一条。
+    if state_name in {"BLIND_SELECT", "SELECTING_HAND"} and current_blind == "boss":
+        boss = blinds.get("boss")
+        if boss is not None:
+            name = " ".join((boss.name or "").split())
+            effect = " ".join((boss.effect or "").split())
+            detail = " — ".join(part for part in (name, effect) if part)
+            if detail:
+                alerts.append(f"Boss 提醒: {detail}")
+
+    # 4) 防憋钱：只在 SHOP 且严格大于 $45 时提示。
+    if state_name == "SHOP" and money > 45:
+        alerts.append(f"资金充裕（${money}）: 优先补齐战力或升级牌型，避免憋钱")
+
+    return alerts
 
 
 def _modifier_fields(card: RawCard) -> dict[str, Any]:
@@ -312,6 +402,7 @@ def _owned_card_view(index: int, card: RawCard) -> CardView:
         "i": index,
         "key": key,
         "name": _text(card.label) or key,
+        "rarity": _joker_rarity(key, card.set),
         "effect": _text(card.value.effect),
         **_modifier_fields(card),
         **_debuff_field(card),
@@ -326,6 +417,7 @@ def _pack_card_view(index: int, card: RawCard) -> CardView:
         "i": index,
         "key": key,
         "name": _text(card.label) or key,
+        "rarity": _joker_rarity(key, card.set),
         "rank": _text(card.value.rank),
         "suit": _text(card.value.suit),
         "effect": _text(card.value.effect),
@@ -346,6 +438,8 @@ class StateView(BaseModel):
     - ``blinds`` 始终包含 small / big / boss 三个键；Boss 的 ``name`` 与
       ``effect`` 即 Boss 名称和效果描述，小型/大型盲注的 ``tag_name`` /
       ``tag_effect`` 表示跳过奖励。
+    - ``alerts`` 只在命中站位、棒球卡、Boss 或资金提醒时出现；它不改变任何
+      动作是否被允许，调用方应优先处理这些提醒再决定下一步。
     """
 
     state: str
@@ -354,6 +448,10 @@ class StateView(BaseModel):
     money: int = 0
     deck: str | None = None
     stake: str | None = None
+    deck_size: int | None = Field(
+        default=None,
+        description="当前牌堆张数（raw.cards.count，不含手牌与弃牌区）；无 cards 时省略。",
+    )
     won: bool | None = None
     current_blind: Literal["small", "big", "boss"] | None = Field(
         default=None,
@@ -384,6 +482,9 @@ class StateView(BaseModel):
     shop: list[ShopOfferView] = Field(default_factory=list)
     blinds: dict[str, BlindView] = Field(default_factory=dict)
     hand_levels: dict[str, int] = Field(default_factory=dict)
+    alerts: list[str] | None = Field(
+        default=None, description="当前值得优先处理的一行提醒；没有提醒时省略。"
+    )
 
     @classmethod
     def from_raw(
@@ -459,6 +560,7 @@ class StateView(BaseModel):
                     name=_text(card.label) or key,
                     rank=_text(card.value.rank),
                     suit=_text(card.value.suit),
+                    rarity=_joker_rarity(key, card.set),
                     price=card.cost.buy,
                     effect=_text(card.value.effect),
                     **_modifier_fields(card),
@@ -472,6 +574,31 @@ class StateView(BaseModel):
             if info.level > 1
         }
 
+        hand_views = [
+            _hand_card_view(index, card)
+            for index, card in enumerate(hand_cards)
+        ]
+        joker_views = [
+            _owned_card_view(index, card)
+            for index, card in enumerate(joker_cards)
+        ]
+        consumable_views = [
+            _owned_card_view(index, card)
+            for index, card in enumerate(consumable_cards)
+        ]
+        pack_views = [
+            _pack_card_view(index, card)
+            for index, card in enumerate(pack_cards)
+        ]
+        alerts = _build_alerts(
+            state_name=state_name,
+            money=raw.money,
+            current_blind=current_blind,
+            jokers=joker_views,
+            shop=shop,
+            blinds=blind_views,
+        )
+
         return cls(
             state=state_name,
             round_num=raw.round_num,
@@ -479,6 +606,7 @@ class StateView(BaseModel):
             money=raw.money,
             deck=_text(raw.deck),
             stake=_text(raw.stake),
+            deck_size=raw.cards.count if raw.cards is not None else None,
             won=True if raw.won else None,
             current_blind=current_blind,  # type: ignore[arg-type]
             blind_target=blind_target,
@@ -496,25 +624,14 @@ class StateView(BaseModel):
                 if raw.consumables is not None
                 else None
             ),
-            hand=[
-                _hand_card_view(index, card)
-                for index, card in enumerate(hand_cards)
-            ],
-            jokers=[
-                _owned_card_view(index, card)
-                for index, card in enumerate(joker_cards)
-            ],
-            consumables=[
-                _owned_card_view(index, card)
-                for index, card in enumerate(consumable_cards)
-            ],
-            pack=[
-                _pack_card_view(index, card)
-                for index, card in enumerate(pack_cards)
-            ],
+            hand=hand_views,
+            jokers=joker_views,
+            consumables=consumable_views,
+            pack=pack_views,
             shop=shop,
             blinds=blind_views,
             hand_levels=hand_levels,
+            alerts=alerts or None,
         )
 
     def to_dict(self) -> dict[str, Any]:
