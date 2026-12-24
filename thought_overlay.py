@@ -1,13 +1,11 @@
-"""只读的 Balatro 实时中文思路悬浮窗（PySide6 / Qt6，每像素透明）。
+"""只读的 Balatro 实时中文思路挂件（PySide6 / Qt6，每像素透明）。
 
-界面是透明异形窗口上的漫画思考气泡：柔和的淡蓝灰投影、饱满圆角纯白主气泡、
-深海蓝描边，以及右下角两颗独立的思考小泡泡。默认只显示最新一句思路；悬停
-出现控制条，可向上展开最近 50 条的平滑滚轮历史（无滚动条）。窗口支持 Windows
-虚拟桌面的任意副屏（包括负坐标），展开时按当前屏幕的 availableGeometry 向上
-锚定底边。启动时抢占 ``Local\\BalatroBotThoughtOverlay`` 互斥量保证单实例；每
-250ms 增量读取 thought_log 的 JSONL，不修改日志文件。
-
-CLI 参数 ``--log`` / ``--mascot``、日志尾读 ``LogTail`` 与语音接口保持兼容。
+默认在屏幕右下角显示小鲸鱼挂件，头顶是漫画思考气泡：柔和的淡蓝灰投影、
+圆角纯白主气泡、深海蓝描边和两颗指向鲸鱼头顶的思考小泡泡。默认只显示最新
+一句思路；悬停出现控制条，可向上展开最近 50 条的平滑滚轮历史。窗口支持
+Windows 虚拟桌面的任意副屏（包括负坐标与不同 DPI 的逻辑像素），并始终以
+小鲸鱼底部为锚点向上撑开。启动时抢占 ``Local\\BalatroBotThoughtOverlay``
+互斥量保证单实例；每 250ms 增量读取 thought_log 的 JSONL，不修改日志文件。
 """
 
 from __future__ import annotations
@@ -20,6 +18,7 @@ import random
 import sys
 import time
 from collections import deque
+from dataclasses import replace as dataclass_replace
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
@@ -35,7 +34,7 @@ from PySide6.QtGui import (
     QPen,
     QPixmap,
 )
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtWidgets import QApplication, QMenu, QWidget
 
 from thought_log import (
     acquire_overlay_mutex,
@@ -70,7 +69,16 @@ ACTION_COLORS: dict[str, str] = {
     "other": "#64748b",
 }
 
-DEFAULT_MASCOT_PATH = Path(__file__).resolve().with_name("mascot.png")
+PROJECT_ROOT = Path(__file__).resolve().parent
+DEFAULT_MASCOT_PATH = PROJECT_ROOT / "assets" / "whale_mascot.png"
+DEFAULT_MASCOT_SIZE = 112
+MIN_MASCOT_SIZE = 64
+MAX_MASCOT_SIZE = 220
+MASCOT_WHEEL_STEP = 8
+DEFAULT_MASCOT_PATH_ENV = "BALATRO_MASCOT_PATH"
+DEFAULT_MASCOT_SIZE_ENV = "BALATRO_MASCOT_SIZE"
+DEFAULT_IDLE_ANIMATION_ENV = "BALATRO_IDLE_ANIMATION"
+DEFAULT_IDLE_QUIP_SECONDS_ENV = "BALATRO_IDLE_QUIP_SECONDS"
 DEFAULT_PLACEHOLDER = (
     "等待第一句思路…\n"
     "调用带 thought 参数的 balatro 工具后，决策理由会实时显示在这里。"
@@ -80,6 +88,17 @@ DEFAULT_PLACEHOLDER = (
 MIN_VISIBLE_WIDTH = 64
 MIN_VISIBLE_HEIGHT = 48
 LINE_HEIGHT_FACTOR = 1.45
+
+# 小鲸鱼挂件交互与动画（逻辑像素 / 毫秒）。
+SNAP_DISTANCE_PX = 28
+MASCOT_CLICK_MOVE_THRESHOLD = 5.0
+MASCOT_BOUNCE_MS = 200
+MASCOT_JUMP_MS = 340
+MASCOT_JUMP_PX = 5.0
+MASCOT_BREATH_PX = 2.0
+MASCOT_TILT_DEGREES = 2.0
+MASCOT_CLICK_DELAY_MS = 400
+RANGE_LINE = "#e2e8f8"
 
 DEFAULT_TYPEWRITER_MS = 65
 TYPEWRITER_FALLBACK_MS = 2000
@@ -189,6 +208,65 @@ def idle_settings_from_env(
         )
         return animation_enabled, DEFAULT_IDLE_QUIP_SECONDS
     return animation_enabled, seconds
+
+
+def mascot_size_from_env(environ: Mapping[str, str] | None = None) -> int:
+    """解析 ``BALATRO_MASCOT_SIZE``：0 隐藏；正数钳制到 64..220；非法回退 112。"""
+
+    env = os.environ if environ is None else environ
+    raw = env.get(DEFAULT_MASCOT_SIZE_ENV)
+    if raw is None or not str(raw).strip():
+        return DEFAULT_MASCOT_SIZE
+    text = str(raw).strip()
+    try:
+        value = int(text)
+    except ValueError:
+        print(
+            f"[thought_overlay] {DEFAULT_MASCOT_SIZE_ENV} 非法值 {raw!r}，"
+            f"使用默认值 {DEFAULT_MASCOT_SIZE}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return DEFAULT_MASCOT_SIZE
+    if value < 0:
+        print(
+            f"[thought_overlay] {DEFAULT_MASCOT_SIZE_ENV} 不能为负数（{raw!r}），"
+            f"使用默认值 {DEFAULT_MASCOT_SIZE}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return DEFAULT_MASCOT_SIZE
+    if value == 0:
+        return 0
+    return max(MIN_MASCOT_SIZE, min(MAX_MASCOT_SIZE, value))
+
+
+def mascot_path_from_env(
+    explicit: str | os.PathLike[str] | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> Path | None:
+    """解析挂件路径：显式参数 > ``BALATRO_MASCOT_PATH`` > assets/whale_mascot.png。"""
+
+    if explicit is not None:
+        text = str(explicit).strip()
+        return Path(text).expanduser() if text else None
+    env = os.environ if environ is None else environ
+    raw = env.get(DEFAULT_MASCOT_PATH_ENV)
+    if raw is not None and str(raw).strip():
+        candidate = Path(str(raw).strip()).expanduser()
+        if not candidate.is_absolute():
+            candidate = PROJECT_ROOT / candidate
+        return candidate
+    return DEFAULT_MASCOT_PATH
+
+
+def overlay_state_path() -> Path:
+    """位置记忆文件（用户本地状态，不写入项目根目录）。"""
+
+    base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+    if base:
+        return Path(base) / "BalatroBot" / "thought_overlay_state.json"
+    return Path.home() / ".local" / "share" / "BalatroBot" / "thought_overlay_state.json"
 
 
 def action_label(action: Any) -> tuple[str, str]:
@@ -507,7 +585,17 @@ class ThoughtOverlay(QWidget):
     HEADER_GAP = 5
     ROW_GAP = 14
     GRIP_HIT = 30
-    MAX_MASCOT_SIZE = 72
+    DEFAULT_MASCOT_SIZE = DEFAULT_MASCOT_SIZE
+    MIN_MASCOT_SIZE = MIN_MASCOT_SIZE
+    MAX_MASCOT_SIZE = MAX_MASCOT_SIZE
+    SNAP_DISTANCE_PX = SNAP_DISTANCE_PX
+    MASCOT_BOUNCE_MS = MASCOT_BOUNCE_MS
+    MASCOT_JUMP_MS = MASCOT_JUMP_MS
+    MASCOT_JUMP_PX = MASCOT_JUMP_PX
+    MASCOT_BREATH_PX = MASCOT_BREATH_PX
+    MASCOT_TILT_DEGREES = MASCOT_TILT_DEGREES
+    MASCOT_CLICK_MOVE_THRESHOLD = MASCOT_CLICK_MOVE_THRESHOLD
+    MASCOT_CLICK_DELAY_MS = MASCOT_CLICK_DELAY_MS
     SCROLL_STEP_PX = 48.0
     VOLUME_STEP = 10
     TYPEWRITER_FALLBACK_MS = TYPEWRITER_FALLBACK_MS
@@ -526,6 +614,8 @@ class ThoughtOverlay(QWidget):
         *,
         mascot: str | os.PathLike[str] | None = None,
         tts: Any | None = None,
+        mascot_size: int | None = None,
+        state_path: str | os.PathLike[str] | None = None,
     ) -> None:
         super().__init__(None)
         self.app = app if app is not None else QApplication.instance()
@@ -534,7 +624,21 @@ class ThoughtOverlay(QWidget):
         self.log_path = Path(log_path)
         self.tail = LogTail(self.log_path)
         self._tts = tts if tts is not None else ThoughtTTS()
+        self._sync_interrupt_fallback = False
         self.typewriter_ms = typewriter_ms_from_env()
+        self._mascot_target_size = (
+            int(mascot_size)
+            if mascot_size is not None
+            else mascot_size_from_env()
+        )
+        if self._mascot_target_size > 0:
+            self._mascot_target_size = max(
+                self.MIN_MASCOT_SIZE,
+                min(self.MAX_MASCOT_SIZE, self._mascot_target_size),
+            )
+        self._state_path = (
+            Path(state_path) if state_path is not None else overlay_state_path()
+        )
         (
             self.idle_animation_enabled,
             self.idle_quip_seconds,
@@ -548,9 +652,13 @@ class ThoughtOverlay(QWidget):
         self._window_opacity = float(self.ALPHA_LEVELS[0])
         self._width = int(self.WIDTH)
         self._height = int(self.HEIGHT)
+        self._bubble_height = int(self.HEIGHT)
         self._x = 0
         self._y = 0
         self._anchor_bottom: int | None = None
+        self._mirrored = False
+        self._bubble_hidden = False
+        self._grip_rect = QRectF()
 
         self._records: deque[dict[str, Any]] = deque(maxlen=self.RECORD_LIMIT)
         self._expanded = False
@@ -577,11 +685,20 @@ class ThoughtOverlay(QWidget):
         self._mascot_photo: Any = None
         self._mascot_path: Path | None = None
         self._mascot_load_error: str | None = None
+        self._mascot_alpha: QPixmap | None = None
 
         self._drag_mode: str | None = None
         self._move_dx: float | None = None
         self._move_dy: float | None = None
         self._resize_origin: tuple[float, int] | None = None
+        self._press_origin: tuple[float, float] | None = None
+        self._press_mascot = False
+        self._drag_moved = False
+        self._pending_mascot_click = False
+
+        # 小鲸鱼交互动画（本地展示层，独立于日志与语音状态）。
+        self._bounce_started_at: float | None = None
+        self._jump_started_at: float | None = None
 
         # 最近一次渲染后的可见内容，供调试与测试读取。
         self._layout_mode = "placeholder"
@@ -626,6 +743,12 @@ class ThoughtOverlay(QWidget):
         self._hide_timer = QTimer(self)
         self._hide_timer.setSingleShot(True)
         self._hide_timer.timeout.connect(self._hide_controls_if_outside)
+        self._mascot_click_timer = QTimer(self)
+        self._mascot_click_timer.setSingleShot(True)
+        self._mascot_click_timer.timeout.connect(self._finish_mascot_click)
+        self._mascot_anim_timer = QTimer(self)
+        self._mascot_anim_timer.setInterval(16)
+        self._mascot_anim_timer.timeout.connect(self._mascot_anim_tick)
         self._scroll_timer = QTimer(self)
         self._scroll_timer.setInterval(15)
         self._scroll_timer.timeout.connect(self._scroll_tick)
@@ -652,8 +775,9 @@ class ThoughtOverlay(QWidget):
         self._install_tts_playback_callback()
 
         self._setup_window()
-        self._load_mascot(mascot)
+        self._load_mascot(mascot, self._mascot_target_size)
         self._position_initial()
+        self._restore_saved_position()
         self._render()
 
     # ------------------------------------------------------------------ 初始化与窗口标志
@@ -679,25 +803,37 @@ class ThoughtOverlay(QWidget):
         self.setMouseTracking(True)
         self.setWindowOpacity(self._window_opacity)
 
-    def _load_mascot(self, mascot: str | os.PathLike[str] | None) -> None:
-        candidate = Path(mascot).expanduser() if mascot else DEFAULT_MASCOT_PATH
+    def _load_mascot(
+        self,
+        mascot: str | os.PathLike[str] | None,
+        target_size: int | None = None,
+    ) -> None:
+        candidate = mascot_path_from_env(mascot)
         self._mascot_pixmap = None
         self._mascot_photo = None
         self._mascot_path = None
         self._mascot_load_error = None
+        self._mascot_alpha = None
+        if target_size is None or int(target_size) <= 0:
+            return
+        if candidate is None:
+            return
         try:
             if not candidate.is_file():
                 return
             pixmap = QPixmap(str(candidate))
             if pixmap.isNull():
                 raise ValueError("QPixmap 无法解码该图片")
-            if pixmap.width() > self.MAX_MASCOT_SIZE or pixmap.height() > self.MAX_MASCOT_SIZE:
-                pixmap = pixmap.scaled(
-                    self.MAX_MASCOT_SIZE,
-                    self.MAX_MASCOT_SIZE,
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
+            target = max(
+                self.MIN_MASCOT_SIZE,
+                min(self.MAX_MASCOT_SIZE, int(target_size)),
+            )
+            pixmap = pixmap.scaled(
+                target,
+                target,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
             self._mascot_pixmap = pixmap
             self._mascot_photo = pixmap
             self._mascot_path = candidate
@@ -715,8 +851,64 @@ class ThoughtOverlay(QWidget):
             available = QRect(0, 0, 1920, 1080)
         self._width = int(self.WIDTH)
         self._x = available.x() + available.width() - self._width - 28
-        self._anchor_bottom = available.y() + available.height() - self.BOTTOM_MARGIN
+        bottom_margin = 0 if self._has_mascot() else self.BOTTOM_MARGIN
+        self._anchor_bottom = (
+            available.y() + available.height() - bottom_margin
+        )
         self._y = self._anchor_bottom - self._height
+
+    def _restore_saved_position(self) -> None:
+        """只恢复小鲸鱼底部锚点与水平位置；坏文件/缺失静默忽略。"""
+
+        if not self._has_mascot():
+            return
+        try:
+            data = json.loads(self._state_path.read_text(encoding="utf-8"))
+            x = int(data["x"])
+            anchor_bottom = int(data["anchor_bottom"])
+        except Exception:  # noqa: BLE001 - 本地位置记忆损坏不应影响启动
+            return
+        if abs(x) > 10_000_000 or abs(anchor_bottom) > 10_000_000:
+            return
+        self._x = x
+        self._anchor_bottom = anchor_bottom
+        self._y = anchor_bottom - self._height
+
+    def _save_position_state(self) -> None:
+        if not self._has_mascot() or self._anchor_bottom is None:
+            return
+        try:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "x": int(self._x),
+                "anchor_bottom": int(self._anchor_bottom),
+            }
+            self._state_path.write_text(
+                json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+            )
+        except Exception as exc:  # noqa: BLE001 - 写位置失败只告警
+            print(
+                f"[thought_overlay] 保存位置失败：{exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    def _has_mascot(self) -> bool:
+        return self._mascot_pixmap is not None and not self._mascot_pixmap.isNull()
+
+    def _mascot_area_height(self) -> int:
+        if not self._has_mascot():
+            return 0
+        _width, height = self._mascot_size()
+        return int(round(height))
+
+    def _should_mirror(self) -> bool:
+        if not self._has_mascot():
+            return False
+        available = self._available_geometry_for_window()
+        center_x = float(self._x) + self._width / 2.0
+        screen_center = float(available.x()) + available.width() / 2.0
+        return center_x < screen_center
 
     def _mascot_size(self) -> tuple[float, float]:
         pixmap = self._mascot_pixmap
@@ -728,38 +920,46 @@ class ThoughtOverlay(QWidget):
         width, height = self._mascot_size()
         if width <= 0 or height <= 0:
             return None
-        right = float(self._width - self.OUTER_MARGIN - 2)
-        bottom = float(self._height - self.OUTER_MARGIN)
-        return QRectF(right - width, bottom - height, width, height)
+        bottom = float(self._height)
+        top = bottom - height
+        if self._mirrored:
+            left = float(self.OUTER_MARGIN)
+        else:
+            left = float(self._width - self.OUTER_MARGIN) - width
+        return QRectF(left, top, width, height)
 
     def _text_width(self) -> tuple[float, float]:
         left = float(self.OUTER_MARGIN + self.PAD_X)
         right_inset = float(self.OUTER_MARGIN + self.PAD_X)
-        mascot_width, _ = self._mascot_size()
-        if mascot_width > 0:
-            right_inset += min(mascot_width, float(self.MAX_MASCOT_SIZE)) + 10.0
         return left, max(80.0, float(self._width) - left - right_inset)
 
     def _body_rect(self) -> QRectF:
+        bubble_height = float(self._bubble_height)
         return QRectF(
             float(self.OUTER_MARGIN),
             float(self.OUTER_MARGIN),
             max(1.0, float(self._width - 2 * self.OUTER_MARGIN)),
-            max(1.0, float(self._height - self.OUTER_MARGIN - self.TAIL_ZONE)),
+            max(1.0, bubble_height - self.OUTER_MARGIN - self.TAIL_ZONE),
         )
 
     def _tail_rects(self) -> tuple[QRectF, QRectF]:
-        body_bottom = float(self._height - self.TAIL_ZONE)
-        mascot_width, _ = self._mascot_size()
-        shift = mascot_width + 12.0 if mascot_width > 0 else 0.0
+        body_bottom = float(self._bubble_height - self.TAIL_ZONE)
         big_radius = float(self.TAIL_BIG_RADIUS)
         small_radius = float(self.TAIL_SMALL_RADIUS)
-        big_cx = max(
-            float(self.OUTER_MARGIN + 80),
-            float(self._width - self.OUTER_MARGIN - 82) - shift,
-        )
+        if self._has_mascot():
+            mascot_rect = self._mascot_rect()
+            assert mascot_rect is not None
+            whale_center_x = mascot_rect.center().x()
+            if self._mirrored:
+                big_cx = whale_center_x + 12.0
+                small_cx = big_cx - 29.0
+            else:
+                big_cx = whale_center_x - 12.0
+                small_cx = big_cx + 29.0
+        else:
+            big_cx = float(self._width - self.OUTER_MARGIN - 82)
+            small_cx = big_cx + 29.0
         big_cy = body_bottom + 8.0
-        small_cx = big_cx + 29.0
         small_cy = body_bottom + 27.0
         return (
             QRectF(
@@ -832,9 +1032,34 @@ class ThoughtOverlay(QWidget):
         height = max(self.MIN_HEIGHT, min(int(limit), int(desired)))
         if self._anchor_bottom is not None:
             available = self._available_geometry_for_window()
-            allowed = max(1, int(self._anchor_bottom) - available.top())
+            allowed = max(
+                1,
+                int(self._anchor_bottom)
+                - available.top()
+                - self._mascot_area_height(),
+            )
             height = min(height, allowed)
         return max(1, int(height))
+
+    def _update_grip_rect(self) -> None:
+        if self._bubble_hidden and self._has_mascot():
+            self._grip_rect = QRectF()
+            return
+        if self._has_mascot():
+            body = self._body_rect()
+            self._grip_rect = QRectF(
+                body.right() - self.GRIP_HIT,
+                body.bottom() - self.GRIP_HIT,
+                float(self.GRIP_HIT),
+                float(self.GRIP_HIT),
+            )
+            return
+        self._grip_rect = QRectF(
+            float(self._width - self.GRIP_HIT),
+            float(self._height - self.GRIP_HIT),
+            float(self.GRIP_HIT),
+            float(self.GRIP_HIT),
+        )
 
     def _apply_geometry(self) -> None:
         if self._anchor_bottom is not None:
@@ -848,7 +1073,36 @@ class ThoughtOverlay(QWidget):
         self._anchor_bottom = self._y + self._height
         self.setFixedSize(self._width, self._height)
         self.move(self._x, self._y)
+        self._mirrored = self._should_mirror()
+        self._update_grip_rect()
         self.update()
+
+    def _snap_to_screen_edges(self) -> bool:
+        """松手时吸附当前屏幕左右/可用底边；不改变虚拟桌面负坐标行为。"""
+
+        available = self._available_geometry_for_window()
+        snap = float(self.SNAP_DISTANCE_PX)
+        moved = False
+        left = float(available.x())
+        right = float(available.x() + available.width())
+        bottom = float(available.y() + available.height())
+        if abs(float(self._x) - left) <= snap:
+            self._x = int(round(left))
+            moved = True
+        elif abs(float(self._x + self._width) - right) <= snap:
+            self._x = int(round(right)) - self._width
+            moved = True
+        anchor = (
+            self._anchor_bottom
+            if self._anchor_bottom is not None
+            else self._y + self._height
+        )
+        if abs(float(anchor) - bottom) <= snap:
+            self._anchor_bottom = int(round(bottom))
+            moved = True
+        if moved:
+            self._apply_geometry()
+        return moved
 
     # ------------------------------------------------------------------ 公开状态 / 测试辅助
     @property
@@ -932,6 +1186,7 @@ class ThoughtOverlay(QWidget):
         self._reset_idle_state()
         self._active_token = token
         self._display_record = record
+        self._start_mascot_jump()
         if self._expanded:
             self._typewriter_timer.stop()
             self._typewriter_fallback_timer.stop()
@@ -1137,6 +1392,7 @@ class ThoughtOverlay(QWidget):
             self.idle_animation_enabled
             and bool(self._records)
             and not self._expanded
+            and not self._bubble_hidden
             and not self._typewriter_active
             and not self._typewriter_waiting
             and not self._tts_busy
@@ -1264,9 +1520,86 @@ class ThoughtOverlay(QWidget):
     def _idle_mascot_offset(self) -> float:
         if self._idle_stage < 1:
             return 0.0
+        period = 1.6 if self._idle_stage >= 2 else 2.8
         return self.IDLE_MASCOT_BOB_PX * math.sin(
-            2.0 * math.pi * self._idle_elapsed / 2.8
+            2.0 * math.pi * self._idle_elapsed / period
         )
+
+    def _idle_mascot_tilt(self) -> float:
+        if self._idle_stage < 2:
+            return 0.0
+        return self.MASCOT_TILT_DEGREES * math.sin(
+            2.0 * math.pi * self._idle_elapsed / 2.1
+        )
+
+    def _animation_now(self) -> float:
+        return time.monotonic()
+
+    def _start_mascot_jump(self) -> None:
+        if not self._has_mascot():
+            return
+        self._jump_started_at = self._animation_now()
+        if not self._mascot_anim_timer.isActive():
+            self._mascot_anim_timer.start()
+        self.update()
+
+    def _start_mascot_bounce(self) -> None:
+        if not self._has_mascot():
+            return
+        self._bounce_started_at = self._animation_now()
+        if not self._mascot_anim_timer.isActive():
+            self._mascot_anim_timer.start()
+        self.update()
+
+    def _mascot_jump_offset(self) -> float:
+        started = self._jump_started_at
+        if started is None:
+            return 0.0
+        elapsed = self._animation_now() - started
+        duration = self.MASCOT_JUMP_MS / 1000.0
+        if elapsed < 0.0 or elapsed >= duration:
+            return 0.0
+        return -self.MASCOT_JUMP_PX * math.sin(math.pi * elapsed / duration)
+
+    def _mascot_bounce_scale(self) -> tuple[float, float]:
+        started = self._bounce_started_at
+        if started is None:
+            return 1.0, 1.0
+        elapsed = self._animation_now() - started
+        duration = self.MASCOT_BOUNCE_MS / 1000.0
+        if elapsed < 0.0 or elapsed >= duration:
+            return 1.0, 1.0
+        pulse = math.sin(math.pi * elapsed / duration) * (
+            1.0 - elapsed / duration
+        )
+        return 1.0 + 0.10 * pulse, 1.0 - 0.10 * pulse
+
+    def _mascot_draw_offset_y(self) -> float:
+        return self._idle_mascot_offset() + self._mascot_jump_offset()
+
+    def _mascot_anim_tick(self) -> None:
+        if self._closed:
+            self._mascot_anim_timer.stop()
+            return
+        now = self._animation_now()
+        jump_duration = self.MASCOT_JUMP_MS / 1000.0
+        bounce_duration = self.MASCOT_BOUNCE_MS / 1000.0
+        if (
+            self._jump_started_at is not None
+            and now - self._jump_started_at >= jump_duration
+        ):
+            self._jump_started_at = None
+        if (
+            self._bounce_started_at is not None
+            and now - self._bounce_started_at >= bounce_duration
+        ):
+            self._bounce_started_at = None
+        self.update()
+        if (
+            self._jump_started_at is None
+            and self._bounce_started_at is None
+        ):
+            self._mascot_anim_timer.stop()
 
 
     # ------------------------------------------------------------------ 文本绘制辅助
@@ -1346,6 +1679,20 @@ class ThoughtOverlay(QWidget):
         self._bubble_badge_override = None
         self._bubble_meta_override = None
 
+        if self._bubble_hidden and self._has_mascot():
+            # 隐藏气泡后窗口只剩小鲸鱼：仍保持脚底锚点与当前位置不变。
+            self._layout_mode = "hidden"
+            self._bubble_height = 0
+            self._height = max(1, self._mascot_area_height())
+            self._history_rows = []
+            self._controls_visible = False
+            self._control_bar_rect = QRectF()
+            self._control_boxes = {}
+            self._control_labels = {}
+            self._apply_geometry()
+            self._idle_view_key = self._idle_view_signature()
+            return
+
         records = list(self._records)
         if not records:
             self._layout_mode = "placeholder"
@@ -1394,8 +1741,11 @@ class ThoughtOverlay(QWidget):
             + self.PAD_BOTTOM
             + self.TAIL_ZONE
         )
-        self._height = self._bounded_height(desired, self.COLLAPSED_MAX_HEIGHT)
-        body_bottom = float(self._height - self.TAIL_ZONE)
+        self._bubble_height = self._bounded_height(
+            desired, self.COLLAPSED_MAX_HEIGHT
+        )
+        self._height = self._bubble_height + self._mascot_area_height()
+        body_bottom = float(self._bubble_height - self.TAIL_ZONE)
         text_top = float(self.OUTER_MARGIN + self.PAD_TOP)
         max_text_height = max(1.0, body_bottom - self.PAD_BOTTOM - text_top)
         lines, _ = _fit_lines(text, self._body_font, inner_width, max_text_height)
@@ -1441,8 +1791,11 @@ class ThoughtOverlay(QWidget):
             + self.PAD_BOTTOM
             + self.TAIL_ZONE
         )
-        self._height = self._bounded_height(desired, self.COLLAPSED_MAX_HEIGHT)
-        body_bottom = float(self._height - self.TAIL_ZONE)
+        self._bubble_height = self._bounded_height(
+            desired, self.COLLAPSED_MAX_HEIGHT
+        )
+        self._height = self._bubble_height + self._mascot_area_height()
+        body_bottom = float(self._bubble_height - self.TAIL_ZONE)
         header_y = float(self.OUTER_MARGIN + self.PAD_TOP)
         text_top = float(header_y + self.HEADER_HEIGHT + self.HEADER_GAP)
         max_text_height = max(1.0, body_bottom - self.PAD_BOTTOM - text_top)
@@ -1469,11 +1822,12 @@ class ThoughtOverlay(QWidget):
         self._bubble_meta_override = meta_text if idle_stage >= 1 else None
 
     def _render_history(self, records: list[dict[str, Any]]) -> None:
-        self._height = self._bounded_height(
+        self._bubble_height = self._bounded_height(
             self.EXPANDED_HEIGHT, self.EXPANDED_HEIGHT
         )
+        self._height = self._bubble_height + self._mascot_area_height()
         inner_left, inner_width = self._text_width()
-        body_bottom = float(self._height - self.TAIL_ZONE)
+        body_bottom = float(self._bubble_height - self.TAIL_ZONE)
         viewport_top = float(self.OUTER_MARGIN + self.PAD_TOP)
         viewport = QRectF(
             float(inner_left),
@@ -1549,6 +1903,7 @@ class ThoughtOverlay(QWidget):
         labels: list[tuple[str, str]] = [
             ("pin", "置顶"),
             ("alpha", "透明"),
+            ("sync", "同步B" if self._interrupt_enabled() else "同步A"),
             ("mode", "收起" if self._expanded else "展开"),
             ("voice", voice_label),
             ("volume_down", "音-"),
@@ -1605,6 +1960,8 @@ class ThoughtOverlay(QWidget):
             return CONTROL_ACTIVE
         if key == "voice" and self._voice_enabled():
             return CONTROL_ACTIVE
+        if key == "sync" and self._interrupt_enabled():
+            return CONTROL_ACTIVE
         return CONTROL_FG
 
     # ------------------------------------------------------------------ 绘制
@@ -1621,38 +1978,161 @@ class ThoughtOverlay(QWidget):
         )
 
     def _draw_background(self, painter: QPainter) -> None:
-        body_rect = self._body_rect()
-        big_rect, small_rect = self._tail_rects()
-        big_scale, small_scale = self._idle_tail_scales()
-        if big_scale != 1.0:
-            big_rect = self._scaled_rect_about_center(big_rect, big_scale)
-        if small_scale != 1.0:
-            small_rect = self._scaled_rect_about_center(small_rect, small_scale)
-
-        _paint_round_shadow(painter, body_rect, float(self.RADIUS))
-        _paint_ellipse_shadow(painter, big_rect)
-        _paint_ellipse_shadow(painter, small_rect)
-
-        pen = QPen(QColor(OUTLINE))
-        pen.setWidthF(float(self.OUTLINE_WIDTH))
-        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        painter.setPen(pen)
-        painter.setBrush(QColor(BUBBLE_BG))
-        painter.drawPath(_rounded_path(body_rect, float(self.RADIUS)))
-        painter.drawEllipse(big_rect)
-        painter.drawEllipse(small_rect)
-
         mascot_rect = self._mascot_rect()
-        if self._mascot_pixmap is not None and mascot_rect is not None:
-            mascot_offset = self._idle_mascot_offset()
-            if mascot_offset:
-                mascot_rect = mascot_rect.translated(0.0, mascot_offset)
-            painter.drawPixmap(
-                mascot_rect,
-                self._mascot_pixmap,
-                QRectF(self._mascot_pixmap.rect()),
+        if self._has_mascot() and mascot_rect is not None:
+            self._paint_whale_decorations(painter, mascot_rect)
+
+        bubble_visible = not (self._bubble_hidden and self._has_mascot())
+        if bubble_visible:
+            body_rect = self._body_rect()
+            big_rect, small_rect = self._tail_rects()
+            big_scale, small_scale = self._idle_tail_scales()
+            if big_scale != 1.0:
+                big_rect = self._scaled_rect_about_center(big_rect, big_scale)
+            if small_scale != 1.0:
+                small_rect = self._scaled_rect_about_center(
+                    small_rect, small_scale
+                )
+
+            _paint_round_shadow(painter, body_rect, float(self.RADIUS))
+            _paint_ellipse_shadow(painter, big_rect)
+            _paint_ellipse_shadow(painter, small_rect)
+
+            pen = QPen(QColor(OUTLINE))
+            pen.setWidthF(float(self.OUTLINE_WIDTH))
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
+            painter.setBrush(QColor(BUBBLE_BG))
+            painter.drawPath(_rounded_path(body_rect, float(self.RADIUS)))
+            painter.drawEllipse(big_rect)
+            painter.drawEllipse(small_rect)
+
+        if self._has_mascot() and mascot_rect is not None:
+            self._paint_mascot(painter, mascot_rect)
+
+    @staticmethod
+    def _paint_star(
+        painter: QPainter, center: QPointF, radius: float, color: QColor
+    ) -> None:
+        path = QPainterPath()
+        for index in range(8):
+            angle = -math.pi / 2.0 + index * math.pi / 4.0
+            reach = radius if index % 2 == 0 else radius * 0.36
+            point = QPointF(
+                center.x() + math.cos(angle) * reach,
+                center.y() + math.sin(angle) * reach,
             )
+            if index == 0:
+                path.moveTo(point)
+            else:
+                path.lineTo(point)
+        path.closeSubpath()
+        painter.fillPath(path, color)
+
+    def _paint_whale_decorations(
+        self, painter: QPainter, mascot_rect: QRectF
+    ) -> None:
+        """鲸鱼周围轻量水波、气泡与星点；不创建额外窗口。"""
+
+        center = mascot_rect.center()
+        phase = self._idle_elapsed
+        painter.save()
+        # 两条柔和的水波波纹，贴近小鲸鱼下方，跟随待机轻微起伏。
+        for index, (lift, alpha, width) in enumerate(
+            ((0.0, 135, 3.0), (5.0, 78, 2.2))
+        ):
+            left = center.x() - mascot_rect.width() * 0.92
+            right = center.x() + mascot_rect.width() * 0.92
+            y = (
+                mascot_rect.bottom()
+                - 2.0
+                - lift
+                + math.sin(phase * 1.8 + index * 1.3) * 1.5
+            )
+            wave = QPainterPath()
+            wave.moveTo(left, y)
+            wave.cubicTo(
+                left + (right - left) * 0.30,
+                y - 6.0,
+                left + (right - left) * 0.70,
+                y + 6.0,
+                right,
+                y,
+            )
+            pen = QPen(QColor(147, 197, 253, alpha))
+            pen.setWidthF(width)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(wave)
+
+        # 透明小气泡缓慢上升，使用确定性相位避免闪烁。
+        for index, (rel_x, radius, alpha) in enumerate(
+            ((-0.58, 5.0, 135), (0.62, 3.8, 115), (0.38, 2.8, 95))
+        ):
+            bob = math.sin(phase * 1.2 + index * 1.7) * 3.0
+            cx = max(
+                float(self.OUTER_MARGIN - 4),
+                min(
+                    float(self._width - self.OUTER_MARGIN + 4),
+                    center.x() + rel_x * mascot_rect.width(),
+                ),
+            )
+            cy = mascot_rect.top() + mascot_rect.height() * (0.30 + index * 0.20) + bob
+            cy = max(2.0, cy)
+            bubble = QRectF(
+                cx - radius, cy - radius, radius * 2.0, radius * 2.0
+            )
+            painter.setPen(QPen(QColor(96, 165, 250, alpha), 1.4))
+            fill = QColor(191, 219, 254)
+            fill.setAlpha(52)
+            painter.setBrush(fill)
+            painter.drawEllipse(bubble)
+
+        # 星点光斑：位置跟着小鲸鱼左右镜像，亮度随待机呼吸。
+        star_side = 1.0 if self._mirrored else -1.0
+        twinkle = 0.72 + 0.28 * math.sin(phase * 2.0)
+        for index, (rel_x, rel_y, radius) in enumerate(
+            ((0.72, 0.22, 5.0), (0.86, 0.52, 3.2), (0.56, 0.68, 2.6))
+        ):
+            sx = center.x() + star_side * mascot_rect.width() * rel_x * 0.75
+            sy = mascot_rect.top() + mascot_rect.height() * rel_y
+            sx = max(4.0, min(float(self._width - 4), sx))
+            star_color = QColor(253, 230, 138, int(190 * twinkle))
+            self._paint_star(
+                painter,
+                QPointF(sx, sy),
+                radius * (0.8 + 0.25 * twinkle + index * 0.04),
+                star_color,
+            )
+        painter.restore()
+
+    def _paint_mascot(
+        self, painter: QPainter, mascot_rect: QRectF
+    ) -> None:
+        pixmap = self._mascot_pixmap
+        if pixmap is None or pixmap.isNull():
+            return
+        offset_y = self._mascot_draw_offset_y()
+        tilt = self._idle_mascot_tilt()
+        scale_x, scale_y = self._mascot_bounce_scale()
+        center = mascot_rect.center()
+        foot_y = mascot_rect.bottom()
+        painter.save()
+        painter.translate(center.x(), foot_y + offset_y)
+        if abs(tilt) > 1e-9:
+            painter.rotate(tilt)
+        if abs(scale_x - 1.0) > 1e-9 or abs(scale_y - 1.0) > 1e-9:
+            painter.scale(scale_x, scale_y)
+        target = QRectF(
+            -mascot_rect.width() / 2.0,
+            -mascot_rect.height(),
+            mascot_rect.width(),
+            mascot_rect.height(),
+        )
+        painter.drawPixmap(target, pixmap, QRectF(pixmap.rect()))
+        painter.restore()
 
     def _paint_controls(self, painter: QPainter) -> None:
         if not self._controls_visible:
@@ -1693,16 +2173,18 @@ class ThoughtOverlay(QWidget):
                 text,
             )
 
+        if self._grip_rect.isEmpty():
+            return
         grip_pen = QPen(QColor(OUTLINE))
         grip_pen.setWidthF(1.8)
         grip_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         painter.setPen(grip_pen)
-        width = float(self._width)
-        height = float(self._height)
+        grip_right = self._grip_rect.right() - 2.0
+        grip_bottom = self._grip_rect.bottom() - 2.0
         for offset in (11.0, 18.0):
             painter.drawLine(
-                QPointF(width - 10.0, height - 9.0 - offset),
-                QPointF(width - 10.0 - offset, height - 9.0),
+                QPointF(grip_right, grip_bottom - offset),
+                QPointF(grip_right - offset, grip_bottom),
             )
 
     def paintEvent(self, event: Any) -> None:  # noqa: N802 - Qt 命名
@@ -1839,7 +2321,7 @@ class ThoughtOverlay(QWidget):
         self.update()
 
     def _show_controls(self, _event: Any = None) -> None:
-        if self._closed:
+        if self._closed or (self._bubble_hidden and self._has_mascot()):
             return
         self._cancel_hide_job()
         self._layout_controls()
@@ -1873,6 +2355,7 @@ class ThoughtOverlay(QWidget):
         actions = {
             "pin": self.toggle_topmost,
             "alpha": self.cycle_alpha,
+            "sync": self.toggle_sync_mode,
             "mode": self.toggle_mode,
             "voice": self.toggle_voice,
             "volume_down": self.decrease_volume,
@@ -1898,6 +2381,36 @@ class ThoughtOverlay(QWidget):
 
     def _voice_enabled(self) -> bool:
         return bool(getattr(self._tts, "enabled", False))
+
+    def _interrupt_enabled(self) -> bool:
+        settings = getattr(self._tts, "settings", None)
+        if settings is not None and hasattr(settings, "interrupt"):
+            return bool(settings.interrupt)
+        return bool(self._sync_interrupt_fallback)
+
+    def toggle_sync_mode(self) -> None:
+        """切换 A（当前句播完再播最新）与 B（新句立即打断）。"""
+
+        if self._closed:
+            return
+        new_value = not self._interrupt_enabled()
+        try:
+            settings = getattr(self._tts, "settings", None)
+            if settings is not None and hasattr(settings, "interrupt"):
+                self._tts.settings = dataclass_replace(
+                    settings, interrupt=new_value
+                )
+            else:
+                self._sync_interrupt_fallback = new_value
+        except Exception as exc:  # noqa: BLE001
+            print(
+                f"[thought_overlay] 切换同步模式失败：{exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return
+        self._layout_controls()
+        self.update()
 
     def _current_volume(self) -> int:
         try:
@@ -2031,6 +2544,8 @@ class ThoughtOverlay(QWidget):
         self._poll_timer.stop()
         self._hide_timer.stop()
         self._scroll_timer.stop()
+        self._cancel_pending_mascot_click()
+        self._mascot_anim_timer.stop()
         self._reset_idle_state()
         self._clear_typewriter_state()
         tts = getattr(self, "_tts", None)
@@ -2102,6 +2617,9 @@ class ThoughtOverlay(QWidget):
                 delta = 0
         if delta:
             x, y = self._event_local_xy(event)
+            if self._has_mascot() and self._in_mascot(x, y):
+                self._resize_mascot_by_wheel(delta)
+                return "break"
             if self._voice_zone_at(x, y):
                 self.adjust_volume(
                     self.VOLUME_STEP if delta > 0 else -self.VOLUME_STEP
@@ -2110,6 +2628,22 @@ class ThoughtOverlay(QWidget):
             if self._expanded and self._records:
                 self._scroll_history(-1 if delta > 0 else 1)
         return "break"
+
+    def _resize_mascot_by_wheel(self, delta: int) -> None:
+        """滚轮悬停小鲸鱼时以 8px 步进缩放；底边锚点保持不变。"""
+
+        if self._closed or not self._has_mascot() or not delta:
+            return
+        target = self._mascot_target_size + (
+            MASCOT_WHEEL_STEP if delta > 0 else -MASCOT_WHEEL_STEP
+        )
+        target = max(self.MIN_MASCOT_SIZE, min(self.MAX_MASCOT_SIZE, target))
+        if target == self._mascot_target_size:
+            return
+        self._anchor_bottom = self._y + self._height
+        self._mascot_target_size = target
+        self._load_mascot(self._mascot_path, target)
+        self._render()
 
     # ------------------------------------------------------------------ 鼠标事件
     @staticmethod
@@ -2147,19 +2681,124 @@ class ThoughtOverlay(QWidget):
         return ThoughtOverlay._event_local_xy(event)
 
     def _is_in_bubble(self, x: float, y: float) -> bool:
+        if self._bubble_hidden and self._has_mascot():
+            return False
         return (
             self.OUTER_MARGIN <= x <= self._width - self.OUTER_MARGIN
-            and self.OUTER_MARGIN <= y <= self._height - self.TAIL_ZONE
+            and self.OUTER_MARGIN <= y <= self._bubble_height - self.TAIL_ZONE
         )
+
+    def _in_mascot(self, x: float, y: float) -> bool:
+        rect = self._mascot_rect()
+        return rect is not None and rect.contains(QPointF(x, y))
 
     def _in_grip(self, x: float, y: float) -> bool:
         return (
-            x >= self._width - self.GRIP_HIT
-            and y >= self._height - self.GRIP_HIT
+            not self._bubble_hidden
+            and not self._grip_rect.isEmpty()
+            and self._grip_rect.contains(QPointF(x, y))
         )
 
+    def _cancel_pending_mascot_click(self) -> None:
+        self._mascot_click_timer.stop()
+        self._pending_mascot_click = False
+
+    def _finish_mascot_click(self) -> None:
+        if self._closed or not self._pending_mascot_click:
+            return
+        self._pending_mascot_click = False
+        self._drag_mode = None
+        self.toggle_bubble_visibility()
+
+    def toggle_bubble_visibility(self) -> None:
+        """单击小鲸鱼时只隐藏/恢复气泡；气泡隐藏后不干扰游戏。"""
+
+        if self._closed or not self._has_mascot():
+            return
+        self._anchor_bottom = self._y + self._height
+        self._bubble_hidden = not self._bubble_hidden
+        self._cancel_pending_mascot_click()
+        self._clear_typewriter_state()
+        if self._bubble_hidden:
+            self._expanded = False
+            self._controls_visible = False
+            self._reset_idle_state()
+        else:
+            self._history_scroll = None
+            self._history_target_scroll = None
+            self._scroll_timer.stop()
+        self._render()
+        if not self._bubble_hidden:
+            self._update_idle_state()
+
+    def _toggle_history_visible(self) -> None:
+        if self._closed:
+            return
+        if self._bubble_hidden and self._has_mascot():
+            self._bubble_hidden = False
+            self._clear_typewriter_state()
+            self._expanded = False
+            self._render()
+        self.toggle_mode()
+
+    def _show_context_menu(self, global_pos: Any = None) -> None:
+        if self._closed:
+            return
+        if global_pos is None:
+            position = self._cursor_global_pos()
+        elif isinstance(global_pos, (tuple, list)):
+            position = QPoint(int(global_pos[0]), int(global_pos[1]))
+        elif isinstance(global_pos, QPoint):
+            position = global_pos
+        else:
+            position = QPoint(global_pos)
+        menu = self._build_context_menu()
+        self._context_menu = menu
+        menu.exec(position)
+
+    def _build_context_menu(self) -> QMenu:
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            "QMenu { background-color: #ffffff; color: #24346b; "
+            "border: 1px solid #b8c7eb; padding: 4px; } "
+            "QMenu::item { padding: 5px 16px; border-radius: 4px; } "
+            "QMenu::item:selected { background-color: #edf2ff; } "
+            "QMenu::item:disabled { color: #9ca3af; }"
+        )
+        voice_action = menu.addAction(
+            "静音语音" if self._voice_enabled() else "开启语音"
+        )
+        voice_action.triggered.connect(
+            lambda checked=False: self.toggle_voice()
+        )
+        interrupt = self._interrupt_enabled()
+        if interrupt:
+            sync_text = "同步模式：切换为 A（播完当前句）"
+        else:
+            sync_text = "同步模式：切换为 B（新句立即打断）"
+        sync_action = menu.addAction(sync_text)
+        sync_action.triggered.connect(
+            lambda checked=False: self.toggle_sync_mode()
+        )
+        history_action = menu.addAction(
+            "收起历史" if self._expanded else "展开历史"
+        )
+        history_action.triggered.connect(
+            lambda checked=False: self._toggle_history_visible()
+        )
+        bubble_text = "显示气泡" if self._bubble_hidden else "隐藏气泡"
+        bubble_action = menu.addAction(bubble_text)
+        bubble_action.setEnabled(self._has_mascot())
+        bubble_action.triggered.connect(
+            lambda checked=False: self.toggle_bubble_visibility()
+        )
+        menu.addSeparator()
+        close_action = menu.addAction("关闭悬浮窗")
+        close_action.triggered.connect(lambda checked=False: self.close())
+        return menu
+
     def _on_double_click(self, event: Any) -> str:
-        """双击气泡内容区切换收起/展开；控制按钮区双击只吞掉，不重复触发。"""
+        """双击气泡切换历史；双击小鲸鱼同样切换历史，单击则点击判定的另一半。"""
 
         if self._closed:
             return "break"
@@ -2170,7 +2809,15 @@ class ThoughtOverlay(QWidget):
                 return "break"
             if self._in_grip(x, y):
                 return "break"
+        if self._has_mascot() and self._in_mascot(x, y):
+            self._cancel_pending_mascot_click()
+            self._drag_mode = None
+            self._drag_moved = False
+            self._press_mascot = False
+            self._toggle_history_visible()
+            return "break"
         if self._is_in_bubble(x, y):
+            self._cancel_pending_mascot_click()
             self._drag_mode = None
             self.toggle_mode()
         return "break"
@@ -2179,6 +2826,21 @@ class ThoughtOverlay(QWidget):
         if self._closed:
             return "break"
         x, y = self._event_local_xy(event)
+        global_x, global_y = self._event_global_xy(event)
+        if self._bubble_hidden and self._has_mascot():
+            self._cancel_pending_mascot_click()
+            self._press_origin = (global_x, global_y)
+            self._drag_moved = False
+            self._press_mascot = self._in_mascot(x, y)
+            if self._press_mascot:
+                self._start_mascot_bounce()
+                self._drag_mode = "move"
+                self._move_dx = global_x - self._x
+                self._move_dy = global_y - self._y
+            else:
+                self._drag_mode = None
+            return "break"
+        self._cancel_pending_mascot_click()
         if self._controls_visible:
             name = self._control_at(x, y)
             if name is not None:
@@ -2186,11 +2848,17 @@ class ThoughtOverlay(QWidget):
                 self._invoke_control(name)
                 return "break"
             if self._in_grip(x, y):
-                global_x, _global_y = self._event_global_xy(event)
+                self._press_origin = (global_x, global_y)
+                self._drag_moved = False
+                self._press_mascot = False
                 self._drag_mode = "resize"
                 self._resize_origin = (global_x, self._width)
                 return "break"
-        global_x, global_y = self._event_global_xy(event)
+        self._press_origin = (global_x, global_y)
+        self._drag_moved = False
+        self._press_mascot = self._in_mascot(x, y)
+        if self._press_mascot:
+            self._start_mascot_bounce()
         self._drag_mode = "move"
         self._move_dx = global_x - self._x
         self._move_dy = global_y - self._y
@@ -2203,6 +2871,13 @@ class ThoughtOverlay(QWidget):
             if self._move_dx is None or self._move_dy is None:
                 return "break"
             global_x, global_y = self._event_global_xy(event)
+            if self._press_origin is not None:
+                dx = global_x - self._press_origin[0]
+                dy = global_y - self._press_origin[1]
+                if math.hypot(dx, dy) > self.MASCOT_CLICK_MOVE_THRESHOLD:
+                    self._drag_moved = True
+            else:
+                self._drag_moved = True
             new_x = int(round(global_x - self._move_dx))
             new_y = int(round(global_y - self._move_dy))
             self._x, self._y = clamp_to_virtual_desktop(
@@ -2212,6 +2887,7 @@ class ThoughtOverlay(QWidget):
             self._apply_geometry()
             return "break"
         if self._drag_mode == "resize" and self._resize_origin is not None:
+            self._drag_moved = True
             global_x, _global_y = self._event_global_xy(event)
             start_x, start_width = self._resize_origin
             available = self._available_geometry_for_window()
@@ -2227,10 +2903,24 @@ class ThoughtOverlay(QWidget):
         return "break"
 
     def _on_release(self, _event: Any) -> str:
+        mode = self._drag_mode
+        moved = self._drag_moved
+        mascot_press = self._press_mascot
+        if mode == "move" and mascot_press and not moved:
+            self._pending_mascot_click = True
+            self._mascot_click_timer.start(self.MASCOT_CLICK_DELAY_MS)
+        elif mode == "move" and moved:
+            self._snap_to_screen_edges()
+            self._save_position_state()
+        elif mode == "resize" and moved:
+            self._save_position_state()
         self._drag_mode = None
         self._resize_origin = None
         self._move_dx = None
         self._move_dy = None
+        self._press_origin = None
+        self._drag_moved = False
+        self._press_mascot = False
         return "break"
 
     # ------------------------------------------------------------------ Qt 事件 -> 内部处理
@@ -2245,6 +2935,13 @@ class ThoughtOverlay(QWidget):
     def mousePressEvent(self, event: Any) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
             self._on_press(event)
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.RightButton:
+            self._cancel_pending_mascot_click()
+            self._drag_mode = None
+            gx, gy = self._event_global_xy(event)
+            self._show_context_menu(QPoint(int(round(gx)), int(round(gy))))
             event.accept()
             return
         super().mousePressEvent(event)
@@ -2288,7 +2985,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--mascot",
         default=None,
-        help="挂件 PNG 路径（默认尝试项目根 mascot.png；不存在时静默忽略）",
+        help="挂件 PNG 路径（默认 BALATRO_MASCOT_PATH 或 assets/whale_mascot.png；不存在时回退纯气泡）",
     )
     args = parser.parse_args(argv)
 

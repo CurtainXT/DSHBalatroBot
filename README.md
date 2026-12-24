@@ -31,7 +31,7 @@ balatro_mcp.py ── RPCBackend.call(method, params) ──┬─ MOCK_MODE 开
 | `joker_data.py` | 从本机 `Balatro.exe` 内嵌 `game.lua` 的 `P_CENTERS` 只读解析得到的 150 张小丑静态稀有度字典 `JOKER_RARITIES`（Common / Uncommon / Rare / Legendary），以及 `XMULT_JOKERS`、`PLUS_MULT_JOKERS`、`POSITION_SENSITIVE_JOKERS` 轻量分类集合。 |
 | `run_notes.py` | 跨局笔记持久化：默认写项目根目录的 `memory.json`；追加带 UTC 时间戳的记录，单条笔记最长 4000 字符，使用进程内锁与同目录临时文件原子替换；读到损坏文件只报错、不会覆盖。 |
 | `thought_log.py` | 实时思考日志与悬浮窗自动拉起：`append_thought()` 以线程锁追加 `live_thoughts.jsonl`，写失败只写 stderr；`ensure_overlay_running()` 用命名互斥量判重，优先同目录 `pythonw.exe` 以无窗口后台方式拉起悬浮窗，每个 MCP 进程最多尝试一次。 |
-| `thought_overlay.py` | 基于 **PySide6 (Qt6)** 的只读透明漫画思考气泡：每像素 Alpha、抗锯齿 QPainter 绘制、微软雅黑与平滑缩放挂件，默认置顶、屏幕右下方（底边距底部 72px），250ms 增量轮询思考日志。默认收起只显示最新一句；悬停控制条或双击气泡可「展开 / 收起」最近 50 条可平滑滚轮滚动的历史，展开时底边锚定、按所在屏幕可用区域向上扩展。可拖到虚拟桌面任意屏幕（负坐标/右侧副屏均可）、右下角可缩放宽度，支持可选 `mascot.png` 挂件；同名互斥量保证单实例。 |
+| `thought_overlay.py` | 基于 **PySide6 (Qt6)** 的只读透明漫画思考气泡：每像素 Alpha、抗锯齿 QPainter 绘制、微软雅黑与平滑缩放挂件，默认置顶、屏幕右下方（底边距底部 72px），250ms 增量轮询思考日志。默认收起只显示最新一句；悬停控制条或双击气泡可「展开 / 收起」最近 50 条可平滑滚轮滚动的历史，展开时底边锚定、按所在屏幕可用区域向上扩展。可拖到虚拟桌面任意屏幕（负坐标/右侧副屏均可）、自动吸附并记忆位置、右下角可缩放宽度；默认加载本地小鲸鱼立绘 `assets/whale_mascot.png`（可替换或隐藏），支持单击隐藏/唤回、双击展开、右键菜单与滚轮互动；同名互斥量保证单实例。 |
 | `thought_tts.py` | 免费轻量中文语音播报：无 Key 时用 `edge-tts`；有 `FISH_API_KEY` 时优先用 Fish Audio 免费模型 `s3-pro-free`，失败/超时/429 时本次自动回退 `edge-tts`。单专属守护线程合成，Windows 用标准库 `ctypes` 调 WinMM MCI 播放临时 MP3，不依赖 ffmpeg/pygame；`speak(text, token=...)` 用 token 串联开播/结束回调，结束原因区分 `completed` / `error` / `superseded` / `stopped`；默认播完当前句再播最新待播句（旧待播仍只保留最新 1 条，已出队合成中的句子不会被丢弃），`BALATRO_TTS_INTERRUPT=1` 时新句立即打断，静音/关闭始终立即打断。 |
 | `tests/` | `pytest` 自动化测试（模型、笔记、RPC 客户端、MCP 工具、stdio 冒烟、实时思考日志、悬浮窗与 TTS 语音）。 |
 | `pyproject.toml` | 项目元数据、依赖和 pytest 配置。 |
@@ -91,7 +91,7 @@ curl -s -X POST http://127.0.0.1:12346/ -H "Content-Type: application/json" \
 
 ## 3. 环境变量速查表
 
-本项目读取下表中的 **23 个可配置环境变量**；不会自动加载 `.env` 文件。请在 Shell 或 MCP 客户端的 `env` 中显式设置。
+本项目读取下表中的 **25 个可配置环境变量**；不会自动加载 `.env` 文件。请在 Shell 或 MCP 客户端的 `env` 中显式设置。
 
 | 环境变量 | 默认值 | 用途与取值 |
 | --- | --- | --- |
@@ -104,6 +104,8 @@ curl -s -X POST http://127.0.0.1:12346/ -H "Content-Type: application/json" \
 | `BALATRO_AUTO_OVERLAY` | 开启（Mock 模式除外） | 自动拉起悬浮窗开关。值为 `0`、`false` 或 `off`（忽略首尾空白与大小写）时关闭；`MOCK_MODE` 开启时默认不拉起，只有显式值为 `1` 才会覆盖。`pytest` 进程因 `PYTEST_CURRENT_TEST` 存在而自动跳过。 |
 | `BALATRO_IDLE_ANIMATION` | 开启（`1`） | 悬浮窗三段式待机演出总开关。去除首尾空白并转小写后为 `0`、`false` 或 `off` 时完全关闭（不启动待机计时、呼吸/思考点动画、垫场碎碎念和长等待提示）；其余值（含未设置/空字符串）开启。 |
 | `BALATRO_IDLE_QUIP_SECONDS` | `8.0` | 进入垫场碎碎念的待机秒数阈值（非负有限数）。`0` 时只保留呼吸/思考动画与 25 秒长等待提示，不替换正文；负数、非数字、`nan`、`inf` 记 stderr 并回退 `8.0`；空值或未设置使用 `8.0`。 |
+| `BALATRO_MASCOT_PATH` | `<项目根目录>\assets\whale_mascot.png` | 挂件 PNG 路径；相对路径相对项目根目录，支持 `~`。手动启动的 `--mascot 路径` 优先于此变量。默认使用仓库内本地小鲸鱼素材；路径不存在时静默回退纯气泡，不留空白占位。 |
+| `BALATRO_MASCOT_SIZE` | `112` | 挂件目标高度（像素）；`0` 隐藏挂件并回退纯气泡。正数小于 64 按 64、大于 220 按 220 钳制；负数或非整数记 stderr 并回退 `112`；空值或未设置使用默认值。 |
 | `BALATRO_TTS_ENABLED` | 开启（`1`） | 悬浮窗语音播报开关。去除首尾空白并转小写后为 `0`、`false` 或 `off` 时静音；未设置或为空字符串时开启。 |
 | `BALATRO_TTS_INTERRUPT` | 关闭（`False`） | 仅当去除首尾空白并转小写后为 `1`、`true`、`yes` 或 `on` 时开启旧行为：新 thought 到达时立即打断正在播放的当前句并播最新句；未设置、空值或其他值均为关闭。关闭时当前句自然播完，期间多条新 thought 只保留最新 1 条待播。静音与关闭窗口不受该变量影响，始终立即停止。 |
 | `BALATRO_TTS_VOLUME` | `80` | 语音播报音量，整数 `0–100`。超出范围自动钳制到 `0..100`；非整数记 stderr 并回退默认值 `80`，空值或未设置直接使用默认值 `80`。悬浮窗运行中可用控制条 `音-` / `音+` 或语音区域滚轮实时调节（`±10`）；调节只改音量数值，不解除手动静音。 |
@@ -119,7 +121,7 @@ curl -s -X POST http://127.0.0.1:12346/ -H "Content-Type: application/json" \
 | `BALATRO_EDGE_BYPASS_PROXY` | `1`（开启） | 是否仅在 `edge-tts` 合成期间临时绕过系统代理、直连 `speech.platform.bing.com`。去空白转小写后为 `0`、`false` 或 `off` 时关闭；未设置或为空字符串时开启。不会关闭全局代理或修改注册表，合成结束（含异常）后恢复原 `NO_PROXY` / `no_proxy`。 |
 | `BALATRO_EDGE_TIMEOUT` | `8.0` | 单次 `edge-tts` 合成超时（秒，正数，按 `asyncio.wait_for` 执行）。非数字、零或负数记 stderr 并回退默认值 `8.0`；空值或未设置直接使用默认值。超时会抛出并记录合成错误、清理临时文件，不会卡住语音线程，后续句子仍会继续处理。 |
 
-补充：`BALATRO_TTS_VOLUME`、`BALATRO_TTS_INTERRUPT`、`FISH_API_KEY`、`FISH_AUDIO_*` 与 `BALATRO_EDGE_*` 仅由 `thought_tts.py` 读取，`BALATRO_TYPEWRITER_MS`、`BALATRO_IDLE_ANIMATION`、`BALATRO_IDLE_QUIP_SECONDS` 仅由 `thought_overlay.py` 读取；文本值为空字符串时回退默认值。写操作的重试数固定默认为 `1`，且只对“连接尚未建立”的错误重试，不会在写请求可能已送达后盲目重放；`retry_backoff=0.25` 秒是 `BalatroRPC` 的构造参数，不是环境变量。`BALATROBOT_RETRIES` 不控制写重试次数。`PYTEST_CURRENT_TEST` 是 `pytest` 自动写入的环境标志，本项目只读取它以跳过自动拉起悬浮窗，不是可配置项。
+补充：`BALATRO_TTS_VOLUME`、`BALATRO_TTS_INTERRUPT`、`FISH_API_KEY`、`FISH_AUDIO_*` 与 `BALATRO_EDGE_*` 仅由 `thought_tts.py` 读取，`BALATRO_TYPEWRITER_MS`、`BALATRO_IDLE_ANIMATION`、`BALATRO_IDLE_QUIP_SECONDS`、`BALATRO_MASCOT_PATH`、`BALATRO_MASCOT_SIZE` 仅由 `thought_overlay.py` 读取；文本值为空字符串时回退默认值。写操作的重试数固定默认为 `1`，且只对“连接尚未建立”的错误重试，不会在写请求可能已送达后盲目重放；`retry_backoff=0.25` 秒是 `BalatroRPC` 的构造参数，不是环境变量。`BALATROBOT_RETRIES` 不控制写重试次数。`PYTEST_CURRENT_TEST` 是 `pytest` 自动写入的环境标志，本项目只读取它以跳过自动拉起悬浮窗，不是可配置项。
 
 ## 4. 启动、模式切换与测试
 
@@ -172,7 +174,7 @@ $env:BALATROBOT_URL = "http://127.0.0.1:12346"  # 可选，默认即此值
 .\.venv\Scripts\python.exe -m pytest -v
 ```
 
-当前基线为 **299 个测试全部通过**：`tests/test_hand_eval.py`（33）、`tests/test_models.py`（28）、`tests/test_jokers.py`（33）、`tests/test_run_notes.py`（12）、`tests/test_rpc_client.py`（21）、`tests/test_thought_log.py`（43）、`tests/test_thought_tts.py`（28）、`tests/test_mcp_tools.py`（101）。测试用 `tmp_path` 隔离 `BALATRO_MEMORY_PATH` 与 `BALATRO_THOUGHT_LOG_PATH`；`test_mcp_tools.py` 还通过 `BALATRO_AUTO_OVERLAY=0` 防止测试触发真实悬浮窗；`test_thought_log.py` 与 `test_thought_tts.py` 通过 `BALATRO_TTS_ENABLED=0` 禁用真实语音，并以替身 mock 掉 `edge_tts`、`httpx` 和 `winmm`，不会联网或真实发声。逐字输出使用 fake TTS 回调与 Qt 离屏事件循环验证，不真实发声；待机演出由虚拟时钟直接推进 `_idle_tick` 验证，不等待真实 3/8/25 秒。悬浮窗测试在 `tests/conftest.py` 中设置 `QT_QPA_PLATFORM=offscreen` 并共享一个 `QApplication`，所有 Qt 用例在离屏后端运行、不访问真实显示桌面。若根目录已有真实对局的 `memory.json`，测试会断言其前后字节不变，不会新建、修改或删除该文件；stdio 子进程测试也断言根目录 `live_thoughts.jsonl` 前后字节不变。
+当前基线为 **307 个测试全部通过**：`tests/test_hand_eval.py`（33）、`tests/test_models.py`（28）、`tests/test_jokers.py`（33）、`tests/test_run_notes.py`（12）、`tests/test_rpc_client.py`（21）、`tests/test_thought_log.py`（51）、`tests/test_thought_tts.py`（28）、`tests/test_mcp_tools.py`（101）。测试用 `tmp_path` 隔离 `BALATRO_MEMORY_PATH` 与 `BALATRO_THOUGHT_LOG_PATH`；`test_mcp_tools.py` 还通过 `BALATRO_AUTO_OVERLAY=0` 防止测试触发真实悬浮窗；`test_thought_log.py` 与 `test_thought_tts.py` 通过 `BALATRO_TTS_ENABLED=0` 禁用真实语音，并以替身 mock 掉 `edge_tts`、`httpx` 和 `winmm`，不会联网或真实发声。逐字输出使用 fake TTS 回调与 Qt 离屏事件循环验证，不真实发声；待机演出由虚拟时钟直接推进 `_idle_tick` 验证，不等待真实 3/8/25 秒。悬浮窗测试在 `tests/conftest.py` 中设置 `QT_QPA_PLATFORM=offscreen` 并共享一个 `QApplication`，所有 Qt 用例在离屏后端运行、不访问真实显示桌面；鲸鱼挂件用例使用临时目录中的素材/位置状态文件（`state_path`），不读写真实用户状态。若根目录已有真实对局的 `memory.json`，测试会断言其前后字节不变，不会新建、修改或删除该文件；stdio 子进程测试也断言根目录 `live_thoughts.jsonl` 前后字节不变。
 
 **Windows / 沙箱注意：** `tests/test_mcp_tools.py` 中的 stdio 冒烟测试会用 `PythonStdioTransport` 实际拉起一个 Python 子进程并建立 stdio 管道。在 DSH 等受限沙箱中运行时，需要允许创建子进程/管道的权限（本仓库验收时以 `danger-full-access` 运行全量测试）；否则该用例可能因 `WinError 5`（拒绝访问）失败。普通 Windows 终端不受此限制。
 
@@ -192,7 +194,9 @@ $env:BALATROBOT_URL = "http://127.0.0.1:12346"  # 可选，默认即此值
 
 悬浮窗只读取思考日志，不修改日志或游戏状态；文件尚不存在时显示等待提示，之后每 250ms 增量读取。`--log` 未指定时按 `BALATRO_THOUGHT_LOG_PATH`、默认 `live_thoughts.jsonl` 的顺序解析（与 MCP Server 一致）。请在启动悬浮窗的同一 Shell 中设置相同的 `BALATRO_THOUGHT_LOG_PATH`，否则两者可能读/写不同文件。
 
-- **透明漫画气泡外观（PySide6 / Qt6）**：窗口使用 `Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool` 与 `Qt.WA_TranslucentBackground` 实现每像素 Alpha，QPainter 开启抗锯齿/平滑缩放绘制：默认宽 420px，四周约 14px 透明外边距，主气泡为纯白 `#FFFFFF`、约 28px 大圆角、深蓝 `#24346B` 3px 描边，带淡蓝灰柔和投影；右下角两颗一大一小独立椭圆思考泡泡同样是白底、深蓝描边与柔和投影，不被主气泡裁切。字体为 Microsoft YaHei UI 11pt（`A-` / `A+` 可在 9–18pt 间调整，正文约 1.45 倍行高）。默认置顶且**不启用全局半透明**（不透明度 1.0；点 `透明` 依次循环 0.92 / 0.80 / 1.0）。可在项目根放置 `mascot.png`，或手动启动时加 `--mascot 路径`，会在尾巴旁按比例平滑缩放显示（最大 72px；不存在则静默忽略）。
+- **透明漫画气泡外观（PySide6 / Qt6）**：窗口使用 `Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool` 与 `Qt.WA_TranslucentBackground` 实现每像素 Alpha，QPainter 开启抗锯齿/平滑缩放绘制：默认宽 420px，四周约 14px 透明外边距，主气泡为纯白 `#FFFFFF`、约 28px 大圆角、深蓝 `#24346B` 3px 描边，带淡蓝灰柔和投影；右下角两颗一大一小独立椭圆思考泡泡同样是白底、深蓝描边与柔和投影，不被主气泡裁切。字体为 Microsoft YaHei UI 11pt（`A-` / `A+` 可在 9–18pt 间调整，正文约 1.45 倍行高）。默认置顶且**不启用全局半透明**（不透明度 1.0；点 `透明` 依次循环 0.92 / 0.80 / 1.0）。小鲸鱼挂件的替换与互动见下方说明。
+- **小鲸鱼挂件与互动**：默认加载随仓库分发的本地透明立绘 `assets/whale_mascot.png`（蓝发小女仆）；也可手动启动时加 `--mascot 路径`，或设置 `BALATRO_MASCOT_PATH` 指向新 PNG。`BALATRO_MASCOT_SIZE` 默认 112px（范围 64–220）；设为 `0` 或图片缺失/损坏时优雅回退纯气泡。挂件默认位于气泡右下方、露出气泡下沿，不遮挡正文；窗口中心位于当前屏幕左半区时，立绘会以 **QPainter 镜像**（水平翻转）贴到气泡左侧，位置与左右镜像随拖动/屏幕切换实时更新。气泡、尾巴、挂件均保持透明背景，挂件按原图比例平滑缩放，底边与气泡下沿对齐。将窗口拖到屏幕左右/顶部/底部附近（约 24px 内）会自动吸附屏幕边缘，并把 `x` 与 `anchor_bottom` 写入用户本地状态文件（Windows `%LOCALAPPDATA%\BalatroBot\thought_overlay_state.json`，无则 `%APPDATA%`，再退回 `~/.local/share/BalatroBot/thought_overlay_state.json`），下次启动恢复位置并经过虚拟桌面可见性校正，避免完全移出屏幕。
+  **互动**：鼠标单击小鲸鱼可隐藏气泡（只留小鲸鱼；`_records`/日志不变），再单击恢复气泡；双击小鲸鱼在气泡可见时切换展开历史、气泡隐藏时恢复气泡并展开；右键小鲸鱼或气泡弹出原生右键菜单（开启/静音语音、同步模式 A/B、展开/收起历史、显示/隐藏气泡、关闭悬浮窗）；按住小鲸鱼拖动超过 5px 才视为拖动（4px 内松开仍算点击，避免误触）；滚轮悬停小鲸鱼时向上/向下每次放大/缩小 8px（钳制 64–220px，底边锚点不变）；滚轮位于控制条语音区域时调音量，展开历史时滚动列表。待机时小鲸鱼会轻呼吸浮动并轻微歪头；语音开播瞬间做一次约 5px 的开心小跳。挂件在展开历史时仍显示在角落；隐藏气泡、展开历史或调整大小时历史真实记录与日志都不受影响。
 - **默认收起态**：只渲染当前语音驱动的记录（空闲时为最新 1 条思路），高度随这一句的行数在约 120–220px 内自适应；顶部彩色圆角胶囊按动作着色（出牌绿、弃牌橙、商店金、重排紫、选盲/开局浅蓝，白字），旁边 `A4·R9 · 19:21:04` 为底注/回合与本地时间，随后是思考正文。内存中始终只保留最近 50 条记录；语音开启且上一条仍在合成/播报时，收起态气泡保持正在展示的那一条（不会瞬间跳到最新句），直到新句的 `on_playback_start` 按 token 切过来或合成失败才兜底刷新（详见下文）；无语音时静音直接显示最新全文。
 - **向上展开 / 收起与多屏**：悬停显示顶部控制条，按钮中的 `展开` / `收起` 切换两种模式；**双击气泡内容区**也可快速切换（控制条与缩放手柄区域会拦下双击，不会重复触发）。展开时底边 `y + height` 保持不变，窗口向上扩展到约 340px 高；扩展高度通过 `QGuiApplication.screenAt(底边中心/窗口中心)` 找到窗口当前所在屏幕的 `availableGeometry()`，顶边不超过当前屏幕可用区域顶部（靠近任务栏/屏幕顶端时自动减小高度），负坐标和右侧/左侧扩展副屏都按虚拟桌面全局坐标处理，不会钳回主屏。展开态显示最近 50 条按时间排序的记录（彩色动作标签，平滑滚轮滚动、无系统滚动条），进入或收到新消息时自动滚到最新一条；点 `收起` 后底边仍保持不动，窗口向下收紧回最新单句。
 - **控制条与其他操作**：控制条按钮依次为 `置顶`（切换置顶）、`透明`（循环透明度）、`展开` / `收起`、`语音`（一键开启 / 静音）、`音-` / `音+`（音量每次 `-10%` / `+10%`）、`A-` / `A+`、`清空`、`×`（关闭悬浮窗，不停止 MCP）；平时完全隐藏，鼠标移入气泡时右上角浮现半透明圆角浅蓝工具条，移出约 350ms 后隐藏。语音按钮开启时显示当前音量（如 `语音80%`），静音时固定显示 `静音`；鼠标悬停在语音按钮或 `音-` / `音+` 区域时，滚轮向上 / 向下可直接 `+10` / `-10` 调音量，且不会误触发历史列表滚动。调节音量（包括在静音状态下调大）只改变数值，**不覆盖手动设置的静音状态**。按住气泡内容任意处可拖动窗口到虚拟桌面任意位置（负坐标/右侧副屏均可；仅保证至少 64×48px 留在虚拟桌面内防止彻底丢失）；右下角隐藏手柄可拖动缩放宽度并自动重排正文和尾巴。收起态点 `清空` 会清空当前显示与内存里的最近 50 条历史缓存，回到等待第一句思路的提示；**不会删除 `live_thoughts.jsonl` 文件**，之后的新记录仍会继续显示（旧行不会重放）。

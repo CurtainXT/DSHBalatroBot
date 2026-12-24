@@ -13,11 +13,12 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from PySide6.QtCore import QPoint, QRect, Qt
+from PySide6.QtCore import QPoint, QPointF, QRect, Qt
 
 import balatro_mcp
 import thought_log
 import thought_overlay
+import thought_tts
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -70,12 +71,23 @@ def overlay_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
-def disable_real_tts(monkeypatch: pytest.MonkeyPatch) -> None:
+def disable_real_tts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """测试套件不得联网或真实发声；语音路径用显式替身验证。"""
 
     monkeypatch.setenv("BALATRO_TTS_ENABLED", "0")
     monkeypatch.setenv("BALATRO_TYPEWRITER_MS", "0")
     monkeypatch.setenv("BALATRO_IDLE_ANIMATION", "0")
+    monkeypatch.setenv(
+        "BALATRO_MASCOT_PATH", str(tmp_path / "__no_mascot__.png")
+    )
+    monkeypatch.setenv("BALATRO_MASCOT_SIZE", "112")
+    monkeypatch.setattr(
+        thought_overlay,
+        "overlay_state_path",
+        lambda: tmp_path / "overlay_state.json",
+    )
     monkeypatch.delenv("BALATRO_IDLE_QUIP_SECONDS", raising=False)
     monkeypatch.delenv("FISH_API_KEY", raising=False)
 
@@ -561,6 +573,7 @@ def test_thought_overlay_qt_smoke(
         assert overlay._control_labels == {
             "pin": "置顶",
             "alpha": "透明",
+            "sync": "同步A",
             "mode": "展开",
             "voice": "静音",
             "volume_down": "音-",
@@ -823,7 +836,11 @@ def test_thought_overlay_qt_mascot_and_width_resize(
 
         overlay._show_controls()
         qt_app.processEvents()
-        press = SimpleNamespace(x=overlay._width - 5, y=overlay._height - 5, x_root=500, y_root=300)
+        grip = overlay._grip_rect
+        assert not grip.isEmpty()
+        press = SimpleNamespace(
+            x=grip.center().x(), y=grip.center().y(), x_root=500, y_root=300
+        )
         assert overlay._on_press(press) == "break"
         assert overlay._drag_mode == "resize"
         assert overlay._on_drag(SimpleNamespace(x_root=460, y_root=300)) == "break"
@@ -1894,9 +1911,10 @@ def test_idle_three_stages_are_local_and_never_pollute_records(
         overlay._idle_tick()
         qt_app.processEvents()
         assert overlay._visible_texts[1] == "长思考 / 压缩中 · 已等待 26s"
+        period = 1.6 if overlay._idle_stage >= 2 else 2.8
         assert overlay._idle_mascot_offset() == pytest.approx(
             thought_overlay.IDLE_MASCOT_BOB_PX
-            * __import__("math").sin(2.0 * __import__("math").pi * 26.2 / 2.8),
+            * __import__("math").sin(2.0 * __import__("math").pi * 26.2 / period),
             abs=1e-9,
         )
     finally:
@@ -2125,3 +2143,660 @@ def test_idle_animation_disabled_and_quip_zero(
     finally:
         if not no_quip._closed:
             no_quip.close()
+
+
+# ------------------------------------------------------------------ 小鲸鱼挂件
+WHALE_ASSET = PROJECT_ROOT / "assets" / "whale_mascot.png"
+
+
+def _whale_mouse(
+    x: float, y: float, global_x: float, global_y: float
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        x=float(x),
+        y=float(y),
+        x_root=float(global_x),
+        y_root=float(global_y),
+    )
+
+
+class _RightClickEvent:
+    def __init__(self, global_x: float, global_y: float) -> None:
+        self._global_x = global_x
+        self._global_y = global_y
+        self.accepted = False
+
+    def button(self) -> Qt.MouseButton:
+        return Qt.MouseButton.RightButton
+
+    def globalPosition(self) -> QPointF:
+        return QPointF(self._global_x, self._global_y)
+
+    def accept(self) -> None:
+        self.accepted = True
+
+
+def test_whale_mascot_env_config_defaults_and_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert thought_overlay.DEFAULT_MASCOT_PATH == (
+        PROJECT_ROOT / "assets" / "whale_mascot.png"
+    )
+    assert WHALE_ASSET.is_file(), "缺少本地小鲸鱼素材 assets/whale_mascot.png"
+    assert thought_overlay.DEFAULT_MASCOT_SIZE == 112
+    assert thought_overlay.MIN_MASCOT_SIZE == 64
+    assert thought_overlay.MAX_MASCOT_SIZE == 220
+
+    assert thought_overlay.mascot_path_from_env(None, {}) == (
+        thought_overlay.DEFAULT_MASCOT_PATH
+    )
+    assert thought_overlay.mascot_path_from_env(
+        None, {"BALATRO_MASCOT_PATH": "assets/custom.png"}
+    ) == (PROJECT_ROOT / "assets" / "custom.png")
+    absolute = tmp_path / "custom.png"
+    assert thought_overlay.mascot_path_from_env(
+        None, {"BALATRO_MASCOT_PATH": str(absolute)}
+    ) == absolute
+    explicit = tmp_path / "explicit.png"
+    assert thought_overlay.mascot_path_from_env(
+        explicit, {"BALATRO_MASCOT_PATH": str(absolute)}
+    ) == explicit
+    assert thought_overlay.mascot_path_from_env(
+        None, {"BALATRO_MASCOT_PATH": "   "}
+    ) == thought_overlay.DEFAULT_MASCOT_PATH
+
+    assert thought_overlay.mascot_size_from_env({}) == 112
+    assert thought_overlay.mascot_size_from_env(
+        {"BALATRO_MASCOT_SIZE": "0"}
+    ) == 0
+    assert thought_overlay.mascot_size_from_env(
+        {"BALATRO_MASCOT_SIZE": "1"}
+    ) == 64
+    assert thought_overlay.mascot_size_from_env(
+        {"BALATRO_MASCOT_SIZE": " 120 "}
+    ) == 120
+    assert thought_overlay.mascot_size_from_env(
+        {"BALATRO_MASCOT_SIZE": "9999"}
+    ) == 220
+    capsys.readouterr()
+    for invalid in ("not-a-number", "-3"):
+        assert thought_overlay.mascot_size_from_env(
+            {"BALATRO_MASCOT_SIZE": invalid}
+        ) == 112
+    error = capsys.readouterr().err
+    assert "BALATRO_MASCOT_SIZE" in error
+
+def test_whale_widget_default_layout_mirror_and_graceful_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    qt_app: Any,
+) -> None:
+    monkeypatch.delenv("BALATRO_MASCOT_PATH", raising=False)
+    monkeypatch.delenv("BALATRO_MASCOT_SIZE", raising=False)
+    log_path = tmp_path / "live_thoughts.jsonl"
+    overlay = thought_overlay.ThoughtOverlay(
+        qt_app, log_path, state_path=tmp_path / "state.json"
+    )
+    try:
+        overlay.show()
+        overlay._poll_log()
+        qt_app.processEvents()
+        assert overlay._has_mascot()
+        assert overlay._mascot_path == thought_overlay.DEFAULT_MASCOT_PATH
+        assert overlay._mascot_pixmap is not None
+        assert overlay._mascot_pixmap.hasAlphaChannel()
+        assert overlay._mascot_pixmap.height() == 112
+        assert overlay._mascot_pixmap.width() <= overlay.MAX_MASCOT_SIZE
+        assert overlay._bubble_height >= overlay.MIN_HEIGHT
+        assert overlay._height == (
+            overlay._bubble_height + overlay._mascot_area_height()
+        )
+        mascot_rect = overlay._mascot_rect()
+        assert mascot_rect is not None
+        assert mascot_rect.bottom() == pytest.approx(overlay._height)
+        assert mascot_rect.right() == pytest.approx(
+            overlay._width - overlay.OUTER_MARGIN
+        )
+        assert overlay._mirrored is False
+
+        available = overlay._available_geometry_for_window()
+        anchor_before = overlay._anchor_bottom
+        overlay._x = int(available.x() + 10)
+        overlay._anchor_bottom = anchor_before
+        overlay._apply_geometry()
+        assert overlay._mirrored is True
+        left_rect = overlay._mascot_rect()
+        assert left_rect is not None
+        assert left_rect.left() == pytest.approx(overlay.OUTER_MARGIN)
+        assert overlay._y + overlay._height == anchor_before
+
+        assert thought_log.append_thought(
+            "play_cards", "鲸鱼读取新思路测试", ante=2, round_num=3, path=log_path
+        )
+        overlay._poll_log()
+        qt_app.processEvents()
+        assert overlay._layout_mode == "bubble"
+        assert overlay._height == (
+            overlay._bubble_height + overlay._mascot_area_height()
+        )
+        anchored = overlay._mascot_rect()
+        assert anchored is not None and anchored.bottom() == pytest.approx(
+            overlay._height
+        )
+        assert overlay._y + overlay._height == anchor_before
+    finally:
+        if not overlay._closed:
+            overlay.close()
+
+    # 缺失文件优雅回退纯气泡，不留空白占位。
+    monkeypatch.setenv(
+        "BALATRO_MASCOT_PATH", str(tmp_path / "missing-mascot.png")
+    )
+    missing = thought_overlay.ThoughtOverlay(
+        qt_app, tmp_path / "missing.jsonl", state_path=tmp_path / "missing.json"
+    )
+    try:
+        missing.show()
+        qt_app.processEvents()
+        assert not missing._has_mascot()
+        assert missing._mascot_pixmap is None
+        assert missing._height == missing._bubble_height
+        assert missing._height <= missing.COLLAPSED_MAX_HEIGHT
+        assert missing._layout_mode == "placeholder"
+    finally:
+        if not missing._closed:
+            missing.close()
+
+    # BALATRO_MASCOT_SIZE=0 隐藏立绘并退回纯气泡。
+    monkeypatch.setenv("BALATRO_MASCOT_PATH", str(WHALE_ASSET))
+    monkeypatch.setenv("BALATRO_MASCOT_SIZE", "0")
+    hidden = thought_overlay.ThoughtOverlay(
+        qt_app, tmp_path / "hidden.jsonl", state_path=tmp_path / "hidden.json"
+    )
+    try:
+        hidden.show()
+        qt_app.processEvents()
+        assert not hidden._has_mascot()
+        assert hidden._height == hidden._bubble_height
+        assert hidden._height <= hidden.COLLAPSED_MAX_HEIGHT
+    finally:
+        if not hidden._closed:
+            hidden.close()
+
+
+def test_whale_controls_fit_sync_toggle_and_context_menu(
+    tmp_path: Path, qt_app: Any
+) -> None:
+    path = tmp_path / "live_thoughts.jsonl"
+    assert thought_log.append_thought(
+        "shop_action", "先看看商店里有什么能补强", ante=3, round_num=6, path=path
+    )
+    tts = thought_tts.ThoughtTTS(
+        thought_tts.TTSSettings(enabled=False, fish_api_key="")
+    )
+    overlay = thought_overlay.ThoughtOverlay(
+        qt_app,
+        path,
+        mascot=WHALE_ASSET,
+        tts=tts,
+        state_path=tmp_path / "state.json",
+    )
+    try:
+        overlay.show()
+        overlay.start()
+        qt_app.processEvents()
+        overlay._show_controls()
+        qt_app.processEvents()
+        assert list(overlay._control_labels) == [
+            "pin",
+            "alpha",
+            "sync",
+            "mode",
+            "voice",
+            "volume_down",
+            "volume_up",
+            "minus",
+            "plus",
+            "clear",
+            "close",
+        ]
+        assert overlay._control_labels["sync"] == "同步A"
+        bar = overlay._control_bar_rect
+        boxes = [overlay._control_boxes[key] for key in overlay._control_labels]
+        assert bar.left() >= overlay.OUTER_MARGIN
+        assert bar.right() <= overlay._width - overlay.OUTER_MARGIN
+        assert all(
+            box.left() >= bar.left() and box.right() <= bar.right()
+            for box in boxes
+        )
+        assert all(
+            left.right() < right.left() for left, right in zip(boxes, boxes[1:])
+        )
+        assert boxes[-1].right() <= overlay._width - overlay.OUTER_MARGIN
+
+        assert tts.settings.interrupt is False
+        overlay._invoke_control("sync")
+        assert tts.settings.interrupt is True
+        assert overlay._interrupt_enabled() is True
+        assert overlay._control_labels["sync"] == "同步B"
+        assert overlay._control_foreground("sync") == thought_overlay.CONTROL_ACTIVE
+        overlay._invoke_control("sync")
+        assert tts.settings.interrupt is False
+        assert overlay._control_labels["sync"] == "同步A"
+        assert overlay._control_foreground("sync") == thought_overlay.CONTROL_FG
+
+        menu = overlay._build_context_menu()
+        actions = [action for action in menu.actions() if not action.isSeparator()]
+        texts = [action.text() for action in actions]
+        assert "开启语音" in texts
+        assert "隐藏气泡" in texts
+        assert "展开历史" in texts
+        assert any("同步模式" in text and "B" in text for text in texts)
+        assert texts[-1] == "关闭悬浮窗"
+        sync_action = next(action for action in actions if "同步模式" in action.text())
+        sync_action.trigger()
+        qt_app.processEvents()
+        assert tts.settings.interrupt is True
+        assert overlay._control_labels["sync"] == "同步B"
+        sync_action.trigger()
+        qt_app.processEvents()
+        assert tts.settings.interrupt is False
+
+        hide_action = next(action for action in actions if action.text() == "隐藏气泡")
+        hide_action.trigger()
+        qt_app.processEvents()
+        assert overlay._bubble_hidden is True
+        assert overlay._layout_mode == "hidden"
+        assert overlay._height == overlay._mascot_area_height()
+        menu2 = overlay._build_context_menu()
+        actions2 = [action for action in menu2.actions() if not action.isSeparator()]
+        show_action = next(action for action in actions2 if action.text() == "显示气泡")
+        show_action.trigger()
+        qt_app.processEvents()
+        assert overlay._bubble_hidden is False
+
+        menu3 = overlay._build_context_menu()
+        expand_action = next(
+            action
+            for action in menu3.actions()
+            if not action.isSeparator() and action.text() == "展开历史"
+        )
+        expand_action.trigger()
+        qt_app.processEvents()
+        assert overlay._expanded is True
+        assert overlay._layout_mode == "history"
+    finally:
+        if not overlay._closed:
+            overlay.close()
+
+
+def test_whale_right_click_opens_context_menu(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt_app: Any
+) -> None:
+    overlay = thought_overlay.ThoughtOverlay(
+        qt_app,
+        tmp_path / "live_thoughts.jsonl",
+        mascot=WHALE_ASSET,
+        state_path=tmp_path / "state.json",
+    )
+    try:
+        overlay.show()
+        qt_app.processEvents()
+        captured: list[Any] = []
+        monkeypatch.setattr(
+            overlay, "_show_context_menu", lambda pos=None: captured.append(pos)
+        )
+        event = _RightClickEvent(overlay._x + 50, overlay._y + 60)
+        overlay.mousePressEvent(event)
+        assert event.accepted is True
+        assert len(captured) == 1
+        assert isinstance(captured[0], QPoint)
+        assert (captured[0].x(), captured[0].y()) == (
+            overlay._x + 50,
+            overlay._y + 60,
+        )
+    finally:
+        if not overlay._closed:
+            overlay.close()
+
+
+def test_whale_click_double_click_hide_and_drag_threshold(
+    tmp_path: Path, qt_app: Any
+) -> None:
+    path = tmp_path / "live_thoughts.jsonl"
+    state_path = tmp_path / "state.json"
+    overlay = thought_overlay.ThoughtOverlay(
+        qt_app, path, mascot=WHALE_ASSET, state_path=state_path
+    )
+    try:
+        overlay.show()
+        overlay.start()
+        qt_app.processEvents()
+        anchor = overlay._anchor_bottom
+        mascot = overlay._mascot_rect()
+        assert mascot is not None
+        cx, cy = mascot.center().x(), mascot.center().y()
+        gx, gy = overlay._x + cx, overlay._y + cy
+
+        overlay._on_press(_whale_mouse(cx, cy, gx, gy))
+        assert overlay._drag_mode == "move"
+        assert overlay._press_mascot is True
+        assert overlay._bounce_started_at is not None
+        assert overlay._mascot_anim_timer.isActive()
+        overlay._on_release(SimpleNamespace())
+        # 单击不立即切换，先给双击留出判定窗口。
+        assert overlay._pending_mascot_click is True
+        assert overlay._mascot_click_timer.isActive()
+        assert overlay._bubble_hidden is False
+        overlay._finish_mascot_click()
+        qt_app.processEvents()
+        assert overlay._bubble_hidden is True
+        assert overlay._layout_mode == "hidden"
+        assert overlay._height == overlay._mascot_area_height()
+        assert overlay._y + overlay._height == anchor
+        assert overlay._controls_visible is False
+        hidden_mascot = overlay._mascot_rect()
+        assert hidden_mascot is not None
+        assert overlay._is_in_bubble(
+            hidden_mascot.center().x(), hidden_mascot.center().y()
+        ) is False
+
+        cx, cy = hidden_mascot.center().x(), hidden_mascot.center().y()
+        overlay._on_press(
+            _whale_mouse(cx, cy, overlay._x + cx, overlay._y + cy)
+        )
+        overlay._on_release(SimpleNamespace())
+        overlay._finish_mascot_click()
+        qt_app.processEvents()
+        assert overlay._bubble_hidden is False
+        assert overlay._layout_mode == "placeholder"
+        assert overlay._height == (
+            overlay._bubble_height + overlay._mascot_area_height()
+        )
+        assert overlay._y + overlay._height == anchor
+
+        assert thought_log.append_thought(
+            "play_cards", "双击小鲸鱼展开历史", ante=2, round_num=4, path=path
+        )
+        overlay._poll_log()
+        qt_app.processEvents()
+        assert overlay._layout_mode == "bubble"
+        mascot = overlay._mascot_rect()
+        assert mascot is not None
+        cx, cy = mascot.center().x(), mascot.center().y()
+        ev = _whale_mouse(cx, cy, overlay._x + cx, overlay._y + cy)
+        overlay._on_double_click(ev)
+        qt_app.processEvents()
+        assert overlay._expanded is True
+        assert overlay._layout_mode == "history"
+        assert overlay._y + overlay._height == anchor
+        mascot = overlay._mascot_rect()
+        assert mascot is not None
+        cx, cy = mascot.center().x(), mascot.center().y()
+        ev = _whale_mouse(cx, cy, overlay._x + cx, overlay._y + cy)
+        overlay._on_double_click(ev)
+        qt_app.processEvents()
+        assert overlay._expanded is False
+        assert overlay._layout_mode == "bubble"
+        assert overlay._y + overlay._height == anchor
+
+        # 4px 拖动视为点击；达到阈值才真正移动。
+        mascot = overlay._mascot_rect()
+        assert mascot is not None
+        cx, cy = mascot.center().x(), mascot.center().y()
+        gx, gy = overlay._x + cx, overlay._y + cy
+        start_x = overlay._x
+        overlay._on_press(_whale_mouse(cx, cy, gx, gy))
+        overlay._on_drag(_whale_mouse(cx, cy, gx + 4, gy))
+        assert overlay._drag_moved is False
+        overlay._on_release(SimpleNamespace())
+        assert overlay._pending_mascot_click is True
+        assert overlay._bubble_hidden is False
+        overlay._cancel_pending_mascot_click()
+        assert overlay._pending_mascot_click is False
+
+        overlay._x = start_x
+        overlay._anchor_bottom = anchor
+        overlay._apply_geometry()
+        overlay._on_press(_whale_mouse(cx, cy, gx, gy))
+        overlay._on_drag(_whale_mouse(cx, cy, gx + 32, gy))
+        assert overlay._drag_moved is True
+        overlay._on_release(SimpleNamespace())
+        assert overlay._pending_mascot_click is False
+        assert overlay._bubble_hidden is False
+        assert overlay._x != start_x
+        assert state_path.exists()
+        saved = json.loads(state_path.read_text(encoding="utf-8"))
+        assert saved["x"] == overlay._x
+        assert saved["anchor_bottom"] == overlay._anchor_bottom
+
+        # 隐藏气泡时双击小鲸鱼：恢复气泡并直接展开历史。
+        overlay.toggle_bubble_visibility()
+        assert overlay._bubble_hidden is True
+        hidden_mascot = overlay._mascot_rect()
+        assert hidden_mascot is not None
+        cx, cy = hidden_mascot.center().x(), hidden_mascot.center().y()
+        overlay._on_double_click(
+            _whale_mouse(cx, cy, overlay._x + cx, overlay._y + cy)
+        )
+        qt_app.processEvents()
+        assert overlay._bubble_hidden is False
+        assert overlay._expanded is True
+        assert overlay._layout_mode == "history"
+    finally:
+        if not overlay._closed:
+            overlay.close()
+
+
+def test_whale_snap_position_memory_and_negative_screen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt_app: Any
+) -> None:
+    state_path = tmp_path / "whale_state.json"
+    overlay = thought_overlay.ThoughtOverlay(
+        qt_app,
+        tmp_path / "live_thoughts.jsonl",
+        mascot=WHALE_ASSET,
+        state_path=state_path,
+    )
+    try:
+        overlay.show()
+        qt_app.processEvents()
+        available = overlay._available_geometry_for_window()
+        right = available.x() + available.width()
+        bottom = available.y() + available.height()
+        overlay._x = right - overlay._width - 12
+        overlay._anchor_bottom = bottom - 12
+        overlay._apply_geometry()
+        assert overlay._snap_to_screen_edges() is True
+        assert overlay._x == right - overlay._width
+        assert overlay._anchor_bottom == bottom
+        assert overlay._y + overlay._height == bottom
+        overlay._save_position_state()
+        saved = json.loads(state_path.read_text(encoding="utf-8"))
+        assert saved == {"x": overlay._x, "anchor_bottom": bottom}
+    finally:
+        if not overlay._closed:
+            overlay.close()
+
+    restored = thought_overlay.ThoughtOverlay(
+        qt_app,
+        tmp_path / "live_thoughts.jsonl",
+        mascot=WHALE_ASSET,
+        state_path=state_path,
+    )
+    try:
+        restored.show()
+        qt_app.processEvents()
+        assert restored._x == saved["x"]
+        assert restored._anchor_bottom == saved["anchor_bottom"]
+        assert restored._y + restored._height == saved["anchor_bottom"]
+
+        monkeypatch.setattr(
+            thought_overlay, "virtual_desktop_rect", lambda: QRect(-1920, 0, 3840, 1080)
+        )
+        monkeypatch.setattr(
+            restored,
+            "_available_geometry_for_window",
+            lambda: QRect(-1920, 0, 1920, 1080),
+        )
+        restored._x = -1920 + 14
+        restored._anchor_bottom = 1080 - 12
+        restored._apply_geometry()
+        assert restored._snap_to_screen_edges() is True
+        assert restored._x == -1920
+        assert restored._anchor_bottom == 1080
+        assert restored._y + restored._height == 1080
+        assert restored._mirrored is True
+        left_rect = restored._mascot_rect()
+        assert left_rect is not None
+        assert left_rect.left() == pytest.approx(restored.OUTER_MARGIN)
+
+        restored._x = 1920 + 200
+        restored._anchor_bottom = 1080
+        restored._apply_geometry()
+        assert restored._mirrored is False
+        right_rect = restored._mascot_rect()
+        assert right_rect is not None
+        assert right_rect.right() == pytest.approx(
+            restored._width - restored.OUTER_MARGIN
+        )
+    finally:
+        if not restored._closed:
+            restored.close()
+
+
+def test_whale_jump_on_playback_start_and_idle_bob_tilt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt_app: Any
+) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr(
+        thought_overlay, "time", SimpleNamespace(monotonic=lambda: clock[0])
+    )
+    monkeypatch.setenv("BALATRO_IDLE_ANIMATION", "1")
+    monkeypatch.setenv("BALATRO_IDLE_QUIP_SECONDS", "8.0")
+    path = tmp_path / "live_thoughts.jsonl"
+    assert thought_log.append_thought(
+        "play_cards", "开心小跳后进入待机呼吸", ante=2, round_num=4, path=path
+    )
+    overlay = thought_overlay.ThoughtOverlay(
+        qt_app,
+        path,
+        mascot=WHALE_ASSET,
+        state_path=tmp_path / "state.json",
+    )
+    try:
+        overlay.show()
+        overlay.start()
+        qt_app.processEvents()
+        token = overlay._token_for_record(overlay._records[-1])
+        assert token is not None
+        overlay._tts_inflight.add(token)
+        overlay._voice_enabled = lambda: True  # type: ignore[method-assign]
+        overlay._on_tts_playback_started(
+            token, overlay._records[-1]["thought"], 1800
+        )
+        assert overlay._jump_started_at == pytest.approx(1000.0)
+        assert overlay._mascot_anim_timer.isActive()
+        clock[0] = 1000.17
+        assert overlay._mascot_jump_offset() == pytest.approx(
+            -overlay.MASCOT_JUMP_PX, abs=0.3
+        )
+        clock[0] = 1000.34
+        assert overlay._mascot_jump_offset() == pytest.approx(0.0, abs=1e-6)
+        overlay._mascot_anim_tick()
+        assert overlay._jump_started_at is None
+        assert overlay._mascot_anim_timer.isActive() is False
+        overlay._tts_inflight.clear()
+        overlay._tts_busy = False
+
+        # 进入待机阶段一（≥3s）：2px 正弦呼吸、尚无歪头。
+        overlay._reset_idle_state()
+        clock[0] = 2000.0
+        overlay._update_idle_state()
+        clock[0] = 2003.0
+        overlay._update_idle_state(advance=True)
+        assert overlay._idle_stage == 1
+        assert overlay._idle_mascot_tilt() == pytest.approx(0.0)
+        assert overlay._idle_mascot_offset() == pytest.approx(
+            overlay.IDLE_MASCOT_BOB_PX
+            * __import__("math").sin(2.0 * __import__("math").pi * 3.0 / 2.8)
+        )
+        assert overlay._mascot_draw_offset_y() == pytest.approx(
+            overlay._idle_mascot_offset()
+        )
+
+        # 阶段二（≥8s）：呼吸周期变轻快，并出现 ±2° 内歪头摆动。
+        clock[0] = 2008.4
+        overlay._update_idle_state(advance=True)
+        assert overlay._idle_stage == 2
+        expected_tilt = overlay.MASCOT_TILT_DEGREES * __import__("math").sin(
+            2.0 * __import__("math").pi * 8.4 / 2.1
+        )
+        assert overlay._idle_mascot_tilt() == pytest.approx(expected_tilt)
+        assert abs(overlay._idle_mascot_tilt()) <= overlay.MASCOT_TILT_DEGREES
+    finally:
+        if not overlay._closed:
+            overlay.close()
+
+
+def test_whale_wheel_resizes_keeps_bottom_anchor_and_clamps(
+    tmp_path: Path, qt_app: Any
+) -> None:
+    overlay = thought_overlay.ThoughtOverlay(
+        qt_app,
+        tmp_path / "live_thoughts.jsonl",
+        mascot=WHALE_ASSET,
+        state_path=tmp_path / "state.json",
+    )
+
+    def wheel(delta: int) -> None:
+        assert overlay._mascot_pixmap is not None
+        rect = overlay._mascot_rect()
+        assert rect is not None
+        event = SimpleNamespace(
+            x=rect.center().x(), y=rect.center().y(), delta=delta
+        )
+        assert overlay._on_mousewheel(event) == "break"
+        qt_app.processEvents()
+
+    try:
+        overlay.show()
+        qt_app.processEvents()
+        assert overlay._mascot_pixmap is not None
+        assert overlay._mascot_pixmap.height() == 112
+        anchor = overlay._anchor_bottom
+        initial_x = overlay._x
+
+        wheel(120)
+        assert overlay._mascot_target_size == 120
+        assert overlay._mascot_pixmap is not None
+        assert overlay._mascot_pixmap.height() == 120
+        assert overlay._anchor_bottom == anchor
+        assert overlay._y + overlay._height == anchor
+        assert overlay._x == initial_x
+
+        wheel(-120)
+        wheel(-120)
+        assert overlay._mascot_target_size == 104
+        assert overlay._mascot_pixmap is not None
+        assert overlay._mascot_pixmap.height() == 104
+        assert overlay._y + overlay._height == anchor
+
+        for _ in range(20):
+            wheel(-120)
+        assert overlay._mascot_target_size == overlay.MIN_MASCOT_SIZE == 64
+        assert overlay._mascot_pixmap is not None
+        assert overlay._mascot_pixmap.height() == 64
+        assert overlay._y + overlay._height == anchor
+
+        for _ in range(30):
+            wheel(120)
+        assert overlay._mascot_target_size == overlay.MAX_MASCOT_SIZE == 220
+        assert overlay._mascot_pixmap is not None
+        assert overlay._mascot_pixmap.height() == 220
+        assert overlay._y + overlay._height == anchor
+    finally:
+        if not overlay._closed:
+            overlay.close()
