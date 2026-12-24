@@ -16,7 +16,9 @@ import argparse
 import json
 import math
 import os
+import random
 import sys
+import time
 from collections import deque
 from pathlib import Path
 from typing import Any, Iterable, Mapping
@@ -80,7 +82,7 @@ MIN_VISIBLE_HEIGHT = 48
 LINE_HEIGHT_FACTOR = 1.45
 
 DEFAULT_TYPEWRITER_MS = 65
-TYPEWRITER_FALLBACK_MS = 6000
+TYPEWRITER_FALLBACK_MS = 2000
 TYPEWRITER_WAIT_TEXT = "……"
 TYPEWRITER_PAUSE_FACTOR = 2.2
 TYPEWRITER_PAUSE_CAP_MS = 260.0
@@ -88,6 +90,37 @@ TYPEWRITER_SYNC_FACTOR = 0.92
 TYPEWRITER_MIN_SYNC_MS = 30.0
 TYPEWRITER_MAX_SYNC_MS = 140.0
 TYPEWRITER_PUNCTUATION = frozenset("，。！？；、…,.!?;")
+
+DEFAULT_IDLE_ANIMATION = True
+DEFAULT_IDLE_QUIP_SECONDS = 8.0
+IDLE_THINK_SECONDS = 3.0
+IDLE_LONG_WAIT_SECONDS = 25.0
+IDLE_QUIP_ROTATE_SECONDS = 9.0
+IDLE_REFRESH_MS = 100
+IDLE_DOTS_INTERVAL = 0.4
+IDLE_MASCOT_BOB_PX = 2.0
+IDLE_TAIL_PULSE_PERIOD = 2.4
+IDLE_BADGE_COLOR = "#5b6ee1"
+IDLE_THINK_DOTS = (".", "..", "...")
+IDLE_QUIP_POOLS: dict[str, tuple[str, ...]] = {
+    "play_discard": (
+        "唔，让我掏出计算器算算怎么出分最高…",
+        "这手牌有点讲究，我仔细瞧瞧…",
+        "等我盘算一下留哪些牌更稳妥…",
+        "容我想想这波怎么打最划算…",
+    ),
+    "shop": (
+        "商店刷得有点纠结，看看买哪个最值…",
+        "摸摸钱包，算算这点金币怎么花…",
+        "让我看看这轮还要不要补点战力…",
+    ),
+    "general": (
+        "先观察一下局势，想想这轮怎么开…",
+        "正在规划接下来的路线，稍等一下下…",
+        "脑子高速运转中，马上就好…",
+    ),
+}
+_IDLE_FALSE_VALUES = frozenset({"0", "false", "off"})
 
 
 def typewriter_ms_from_env(
@@ -119,6 +152,43 @@ def typewriter_ms_from_env(
         )
         return DEFAULT_TYPEWRITER_MS
     return value
+
+
+def idle_settings_from_env(
+    environ: Mapping[str, str] | None = None,
+) -> tuple[bool, float]:
+    """解析待机演出的 ``(是否开启, 垫场阈值秒数)``。"""
+
+    env = os.environ if environ is None else environ
+    raw_animation = env.get("BALATRO_IDLE_ANIMATION")
+    animation_enabled = (
+        DEFAULT_IDLE_ANIMATION
+        if raw_animation is None
+        else str(raw_animation).strip().lower() not in _IDLE_FALSE_VALUES
+    )
+    raw_seconds = env.get("BALATRO_IDLE_QUIP_SECONDS")
+    if raw_seconds is None or not str(raw_seconds).strip():
+        return animation_enabled, DEFAULT_IDLE_QUIP_SECONDS
+    text = str(raw_seconds).strip()
+    try:
+        seconds = float(text)
+    except ValueError:
+        print(
+            f"[thought_overlay] BALATRO_IDLE_QUIP_SECONDS 非法值 {raw_seconds!r}，"
+            f"使用默认值 {DEFAULT_IDLE_QUIP_SECONDS}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return animation_enabled, DEFAULT_IDLE_QUIP_SECONDS
+    if not math.isfinite(seconds) or seconds < 0:
+        print(
+            f"[thought_overlay] BALATRO_IDLE_QUIP_SECONDS 必须是非负有限数"
+            f"（{raw_seconds!r}），使用默认值 {DEFAULT_IDLE_QUIP_SECONDS}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return animation_enabled, DEFAULT_IDLE_QUIP_SECONDS
+    return animation_enabled, seconds
 
 
 def action_label(action: Any) -> tuple[str, str]:
@@ -404,7 +474,8 @@ def _fit_lines(
 class ThoughtOverlay(QWidget):
     """透明漫画思考气泡；只读日志，不写任何文件。"""
 
-    tts_playback_started = Signal(str, object)
+    tts_playback_started = Signal(object, str, object)
+    tts_playback_done = Signal(object, str)
 
     POLL_MS = 250
     WIDTH = 420
@@ -440,6 +511,11 @@ class ThoughtOverlay(QWidget):
     SCROLL_STEP_PX = 48.0
     VOLUME_STEP = 10
     TYPEWRITER_FALLBACK_MS = TYPEWRITER_FALLBACK_MS
+    IDLE_THINK_SECONDS = IDLE_THINK_SECONDS
+    IDLE_LONG_WAIT_SECONDS = IDLE_LONG_WAIT_SECONDS
+    IDLE_QUIP_ROTATE_SECONDS = IDLE_QUIP_ROTATE_SECONDS
+    IDLE_REFRESH_MS = IDLE_REFRESH_MS
+    IDLE_MASCOT_BOB_PX = IDLE_MASCOT_BOB_PX
     MIN_VISIBLE_WIDTH = MIN_VISIBLE_WIDTH
     MIN_VISIBLE_HEIGHT = MIN_VISIBLE_HEIGHT
 
@@ -459,6 +535,10 @@ class ThoughtOverlay(QWidget):
         self.tail = LogTail(self.log_path)
         self._tts = tts if tts is not None else ThoughtTTS()
         self.typewriter_ms = typewriter_ms_from_env()
+        (
+            self.idle_animation_enabled,
+            self.idle_quip_seconds,
+        ) = idle_settings_from_env()
         self._initial_poll_done = False
         self._closed = False
 
@@ -476,6 +556,13 @@ class ThoughtOverlay(QWidget):
         self._expanded = False
         self._placeholder_text: str | None = DEFAULT_PLACEHOLDER
         self._missing: bool | None = None
+        self._display_record: Mapping[str, Any] | None = None
+        self._active_token: Any | None = None
+        self._next_token = 1
+        self._token_to_record: dict[Any, Mapping[str, Any]] = {}
+        self._record_tokens: dict[int, Any] = {}
+        self._tts_inflight: set[Any] = set()
+        self._tts_busy = False
 
         self._controls_visible = False
         self._control_bar_rect = QRectF()
@@ -505,6 +592,8 @@ class ThoughtOverlay(QWidget):
         self._visible_texts: list[str] = []
         self._visible_thought_texts: list[str] = []
         self._visible_badges: list[tuple[str, str]] = []
+        self._bubble_badge_override: tuple[str, str] | None = None
+        self._bubble_meta_override: str | None = None
 
         self._history_rows: list[tuple[dict[str, Any], list[str], float]] = []
         self._history_viewport = QRectF()
@@ -519,6 +608,17 @@ class ThoughtOverlay(QWidget):
         self._typewriter_shown_chars = 0
         self._typewriter_base_delay = float(self.typewriter_ms)
         self._bubble_text_override: str | None = None
+
+        # 三段式待机演出：只影响本地显示，不写入日志或 _records。
+        self._idle_elapsed = 0.0
+        self._idle_running_since: float | None = None
+        self._idle_stage = 0
+        self._idle_quip_text: str | None = None
+        self._idle_quip_bucket = -1
+        self._idle_quip_pool_key: str | None = None
+        self._idle_last_quip: str | None = None
+        self._idle_view_key: tuple[Any, ...] = (0, 0, 0, None)
+        self._idle_rng = random.Random()
 
         self._poll_timer = QTimer(self)
         self._poll_timer.setInterval(self.POLL_MS)
@@ -537,8 +637,18 @@ class ThoughtOverlay(QWidget):
         self._typewriter_fallback_timer.timeout.connect(
             self._typewriter_fallback
         )
+        self._idle_timer = QTimer(self)
+        self._idle_timer.setInterval(self.IDLE_REFRESH_MS)
+        self._idle_timer.timeout.connect(self._idle_tick)
 
-        self.tts_playback_started.connect(self._on_tts_playback_started)
+        self.tts_playback_started.connect(
+            self._on_tts_playback_started,
+            Qt.ConnectionType.QueuedConnection,
+        )
+        self.tts_playback_done.connect(
+            self._on_tts_playback_done,
+            Qt.ConnectionType.QueuedConnection,
+        )
         self._install_tts_playback_callback()
 
         self._setup_window()
@@ -762,43 +872,79 @@ class ThoughtOverlay(QWidget):
                 "on_playback_start",
                 self._threadsafe_tts_playback_started,
             )
+            setattr(
+                self._tts,
+                "on_playback_done",
+                self._threadsafe_tts_playback_done,
+            )
         except Exception as exc:  # noqa: BLE001 - 第三方替身可能禁止动态属性
             print(
-                f"[thought_overlay] 无法安装语音开播回调：{exc}",
+                f"[thought_overlay] 无法安装语音回调：{exc}",
                 file=sys.stderr,
                 flush=True,
             )
 
     def _threadsafe_tts_playback_started(
-        self, text: Any, duration_ms: Any
+        self, token: Any, text: Any, duration_ms: Any
     ) -> None:
         """可由语音线程调用：只发 Qt 信号，由主线程收到后更新界面。"""
 
         try:
-            self.tts_playback_started.emit(str(text), duration_ms)
+            self.tts_playback_started.emit(token, str(text), duration_ms)
         except RuntimeError:
             pass
 
-    @staticmethod
-    def _texts_match_for_sync(full_text: str, callback_text: str) -> bool:
-        candidate = clean_thought(str(callback_text or ""))
-        if not candidate:
-            return False
-        return clean_thought(full_text) == candidate
+    def _threadsafe_tts_playback_done(self, token: Any, reason: Any) -> None:
+        try:
+            self.tts_playback_done.emit(token, str(reason))
+        except RuntimeError:
+            pass
 
-    def _on_tts_playback_started(self, text: str, duration_ms: Any) -> None:
-        if (
-            self._closed
-            or not self._typewriter_waiting
-            or self._expanded
-            or self._typewriter_full_text is None
-        ):
+    def _bind_record_token(self, record: dict[str, Any]) -> int:
+        while len(self._records) >= self.RECORD_LIMIT:
+            oldest = self._records.popleft()
+            old_token = self._record_tokens.pop(id(oldest), None)
+            if old_token is not None:
+                self._token_to_record.pop(old_token, None)
+        token = self._next_token
+        self._next_token += 1
+        self._records.append(record)
+        self._record_tokens[id(record)] = token
+        self._token_to_record[token] = record
+        return token
+
+    def _token_for_record(self, record: Mapping[str, Any]) -> Any | None:
+        return self._record_tokens.get(id(record))
+
+    def _record_for_token(self, token: Any) -> Mapping[str, Any] | None:
+        return self._token_to_record.get(token)
+
+    def _on_tts_playback_started(
+        self, token: Any, text: str, duration_ms: Any
+    ) -> None:
+        if self._closed:
             return
-        full_text = self._typewriter_full_text
-        if not self._texts_match_for_sync(full_text, text):
+        if token not in self._tts_inflight or not self._voice_enabled():
             return
-        self._typewriter_fallback_timer.stop()
-        self._typewriter_waiting = False
+        record = self._record_for_token(token)
+        if record is None:
+            return
+        self._reset_idle_state()
+        self._active_token = token
+        self._display_record = record
+        if self._expanded:
+            self._typewriter_timer.stop()
+            self._typewriter_fallback_timer.stop()
+            self._typewriter_active = False
+            self._typewriter_waiting = False
+            self._typewriter_full_text = None
+            self._bubble_text_override = None
+            return
+        full_text = self._thought_text(record)
+        if self.typewriter_ms <= 0:
+            self._clear_typewriter_state()
+            self._render()
+            return
         base_delay = float(self.typewriter_ms)
         if isinstance(duration_ms, (int, float)) and not isinstance(
             duration_ms, bool
@@ -806,13 +952,24 @@ class ThoughtOverlay(QWidget):
             numeric = float(duration_ms)
             if math.isfinite(numeric) and numeric > 0:
                 adaptive = (
-                    numeric / max(1, len(text)) * TYPEWRITER_SYNC_FACTOR
+                    numeric / max(1, len(full_text)) * TYPEWRITER_SYNC_FACTOR
                 )
                 base_delay = max(
                     TYPEWRITER_MIN_SYNC_MS,
                     min(TYPEWRITER_MAX_SYNC_MS, adaptive),
                 )
         self._begin_typewriter(full_text, base_delay)
+
+    def _on_tts_playback_done(self, token: Any, reason: str) -> None:
+        if self._closed:
+            return
+        if token not in self._tts_inflight:
+            return
+        self._tts_inflight.discard(token)
+        self._tts_busy = bool(self._tts_inflight)
+        if reason == "error" and not self._tts_inflight:
+            self._reveal_latest_now()
+        self._update_idle_state()
 
     def _clear_typewriter_state(self) -> None:
         self._typewriter_timer.stop()
@@ -823,25 +980,90 @@ class ThoughtOverlay(QWidget):
         self._typewriter_shown_chars = 0
         self._bubble_text_override = None
 
-    def _handle_new_thought(self, record: Mapping[str, Any]) -> None:
-        """收起态的新思路：静音立即打字；语音开启则先等开播，最多 1.5 秒。"""
+    def _speak_record(self, record: Mapping[str, Any], token: Any) -> bool:
+        thought = record.get("thought")
+        if not isinstance(thought, str) or not thought.strip():
+            return False
+        self._reset_idle_state()
+        self._tts_inflight.add(token)
+        self._tts_busy = True
+        try:
+            self._tts.speak(thought, token=token)
+        except Exception as exc:  # noqa: BLE001 - 语音异常绝不影响显示
+            self._tts_inflight.discard(token)
+            self._tts_busy = bool(self._tts_inflight)
+            print(
+                f"[thought_overlay] 语音播报调用失败：{exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return False
+        return True
 
+    def _present_record_now(
+        self, record: Mapping[str, Any], token: Any | None
+    ) -> None:
         self._clear_typewriter_state()
-        if self._expanded or self.typewriter_ms <= 0:
+        self._active_token = token
+        self._display_record = record
+        self._bubble_text_override = None
+        self._render()
+
+    def _reveal_latest_now(self) -> None:
+        if not self._records:
+            return
+        latest = self._records[-1]
+        token = self._token_for_record(latest)
+        self._clear_typewriter_state()
+        self._active_token = token
+        self._display_record = latest
+        self._bubble_text_override = None
+        self._render()
+
+    def _on_new_records(
+        self, items: list[tuple[dict[str, Any], int]]
+    ) -> None:
+        if not items:
+            return
+        self._reset_idle_state()
+        latest_record, latest_token = items[-1]
+        if self._expanded:
+            if self._voice_enabled():
+                for record, token in items:
+                    self._speak_record(record, token)
+            else:
+                self._display_record = latest_record
+                self._active_token = latest_token
             self._render()
             return
-        full_text = self._thought_text(record)
-        self._typewriter_full_text = full_text
-        if self._voice_enabled():
+        if not self._voice_enabled():
+            self._present_record_now(latest_record, latest_token)
+            self._update_idle_state()
+            return
+        bubble_empty = (
+            self._active_token is None
+            or self._display_record is None
+            or self._active_token not in self._token_to_record
+        )
+        for record, token in items:
+            self._speak_record(record, token)
+        if bubble_empty and not self._typewriter_waiting:
+            # 没有正在显示的旧句：先挂轻量等待提示，收到开播回调或兜底后再揭示。
+            wait_record, wait_token = items[0]
+            self._clear_typewriter_state()
+            self._active_token = wait_token
+            self._display_record = wait_record
+            self._typewriter_full_text = self._thought_text(wait_record)
+            self._typewriter_base_delay = float(self.typewriter_ms)
             self._typewriter_waiting = True
             self._bubble_text_override = TYPEWRITER_WAIT_TEXT
-            self._typewriter_base_delay = float(self.typewriter_ms)
             self._render()
             self._typewriter_fallback_timer.start(self.TYPEWRITER_FALLBACK_MS)
-        else:
-            self._begin_typewriter(full_text, float(self.typewriter_ms))
+        self._render()
+        self._update_idle_state()
 
     def _begin_typewriter(self, full_text: str, base_delay: float) -> None:
+        self._reset_idle_state()
         self._typewriter_timer.stop()
         self._typewriter_fallback_timer.stop()
         self._typewriter_waiting = False
@@ -891,6 +1113,7 @@ class ThoughtOverlay(QWidget):
             self._typewriter_full_text = None
             self._bubble_text_override = None
             self._render()
+            self._update_idle_state()
             return
         self._bubble_text_override = full_text[:shown]
         self._render()
@@ -904,13 +1127,147 @@ class ThoughtOverlay(QWidget):
             or not self._typewriter_waiting
         ):
             return
-        full_text = self._typewriter_full_text
-        if full_text is None:
-            self._clear_typewriter_state()
-            return
         self._typewriter_fallback_timer.stop()
-        self._typewriter_waiting = False
-        self._begin_typewriter(full_text, float(self.typewriter_ms))
+        self._reveal_latest_now()
+        self._update_idle_state()
+
+    # ------------------------------------------------------------------ 三段式待机演出
+    def _idle_conditions_met(self) -> bool:
+        return (
+            self.idle_animation_enabled
+            and bool(self._records)
+            and not self._expanded
+            and not self._typewriter_active
+            and not self._typewriter_waiting
+            and not self._tts_busy
+            and not self._tts_inflight
+        )
+
+    def _idle_stage_for(self, elapsed: float) -> int:
+        if not self.idle_animation_enabled:
+            return 0
+        if elapsed >= self.IDLE_LONG_WAIT_SECONDS:
+            return 3
+        if self.idle_quip_seconds > 0 and elapsed >= self.idle_quip_seconds:
+            return 2
+        if elapsed >= self.IDLE_THINK_SECONDS:
+            return 1
+        return 0
+
+    def _idle_pool_key(self) -> str:
+        if not self._records:
+            return "general"
+        _label, tag = action_label(self._records[-1].get("action"))
+        if tag in {"play", "discard"}:
+            return "play_discard"
+        if tag == "shop":
+            return "shop"
+        return "general"
+
+    def _pick_idle_quip(self, pool_key: str) -> str:
+        pool = IDLE_QUIP_POOLS.get(pool_key, IDLE_QUIP_POOLS["general"])
+        candidates = tuple(item for item in pool if item != self._idle_last_quip) or pool
+        choice = self._idle_rng.choice(candidates)
+        self._idle_last_quip = choice
+        return choice
+
+    def _prepare_idle_quip(self, elapsed: float) -> None:
+        if self.idle_quip_seconds <= 0 or elapsed < self.idle_quip_seconds:
+            return
+        pool_key = self._idle_pool_key()
+        bucket = int(
+            max(0.0, elapsed - self.idle_quip_seconds)
+            // self.IDLE_QUIP_ROTATE_SECONDS
+        )
+        if (
+            self._idle_quip_text is None
+            or self._idle_quip_pool_key != pool_key
+            or self._idle_quip_bucket != bucket
+        ):
+            self._idle_quip_text = self._pick_idle_quip(pool_key)
+            self._idle_quip_bucket = bucket
+            self._idle_quip_pool_key = pool_key
+
+    def _idle_view_signature(self) -> tuple[Any, ...]:
+        stage = self._idle_stage
+        if stage <= 0:
+            return (0, 0, 0, None)
+        dots = (
+            int(self._idle_elapsed / IDLE_DOTS_INTERVAL)
+            % len(IDLE_THINK_DOTS)
+            if stage < 3
+            else 0
+        )
+        seconds = int(self._idle_elapsed) if stage >= 3 else 0
+        quip = self._idle_quip_text if stage >= 2 else None
+        return (stage, dots, seconds, quip)
+
+    def _reset_idle_state(self) -> None:
+        if hasattr(self, "_idle_timer"):
+            self._idle_timer.stop()
+        self._idle_running_since = None
+        self._idle_elapsed = 0.0
+        self._idle_stage = 0
+        self._idle_quip_text = None
+        self._idle_quip_bucket = -1
+        self._idle_quip_pool_key = None
+        self._idle_last_quip = None
+        self._idle_view_key = (0, 0, 0, None)
+
+    def _update_idle_state(self, advance: bool = False) -> None:
+        if self._closed:
+            return
+        now = time.monotonic()
+        if not self._idle_conditions_met():
+            self._idle_timer.stop()
+            self._idle_running_since = None
+            self._idle_stage = 0
+            self._idle_view_key = (0, 0, 0, None)
+            return
+        if self._idle_running_since is None:
+            self._idle_running_since = now
+        elif advance:
+            delta = max(0.0, now - self._idle_running_since)
+            self._idle_elapsed += delta
+            self._idle_running_since = now
+        self._idle_stage = self._idle_stage_for(self._idle_elapsed)
+        if self._idle_stage >= 2:
+            self._prepare_idle_quip(self._idle_elapsed)
+        if not self._idle_timer.isActive():
+            self._idle_timer.start(self.IDLE_REFRESH_MS)
+        signature = self._idle_view_signature()
+        if signature != self._idle_view_key:
+            self._idle_view_key = signature
+            self._render()
+        else:
+            self.update()
+
+    def _idle_tick(self) -> None:
+        if self._closed:
+            return
+        self._update_idle_state(advance=True)
+
+    def _idle_tail_scales(self) -> tuple[float, float]:
+        if self._idle_stage < 1:
+            return 1.0, 1.0
+        phase = (
+            2.0
+            * math.pi
+            * (self._idle_elapsed % IDLE_TAIL_PULSE_PERIOD)
+            / IDLE_TAIL_PULSE_PERIOD
+        )
+        return (
+            1.0 + 0.09 * math.sin(phase),
+            1.0 + 0.11 * math.sin(phase + 1.2),
+        )
+
+    def _idle_mascot_offset(self) -> float:
+        if self._idle_stage < 1:
+            return 0.0
+        return self.IDLE_MASCOT_BOB_PX * math.sin(
+            2.0 * math.pi * self._idle_elapsed / 2.8
+        )
+
 
     # ------------------------------------------------------------------ 文本绘制辅助
     @staticmethod
@@ -941,9 +1298,15 @@ class ThoughtOverlay(QWidget):
         record: Mapping[str, Any],
         x: float,
         y: float,
+        *,
+        badge_override: tuple[str, str] | None = None,
+        meta_override: str | None = None,
     ) -> None:
-        label, tag = action_label(record.get("action"))
-        color = ACTION_COLORS.get(tag, ACTION_COLORS["other"])
+        if badge_override is not None:
+            label, color = badge_override
+        else:
+            label, tag = action_label(record.get("action"))
+            color = ACTION_COLORS.get(tag, ACTION_COLORS["other"])
         badge_metrics = QFontMetricsF(self._badge_font)
         badge_width = badge_metrics.horizontalAdvance(label) + 24.0
         badge_rect = QRectF(x, y, badge_width, float(self.HEADER_HEIGHT))
@@ -970,7 +1333,7 @@ class ThoughtOverlay(QWidget):
                     meta_metrics, y + self.HEADER_HEIGHT / 2.0
                 ),
             ),
-            format_meta(record),
+            meta_override if meta_override is not None else format_meta(record),
         )
 
     # ------------------------------------------------------------------ 渲染数据计算
@@ -980,11 +1343,14 @@ class ThoughtOverlay(QWidget):
         self._visible_texts = []
         self._visible_thought_texts = []
         self._visible_badges = []
+        self._bubble_badge_override = None
+        self._bubble_meta_override = None
 
         records = list(self._records)
         if not records:
             self._layout_mode = "placeholder"
             self._history_rows = []
+            self._display_record = None
             self._render_placeholder()
         elif self._expanded:
             self._layout_mode = "history"
@@ -992,9 +1358,28 @@ class ThoughtOverlay(QWidget):
         else:
             self._layout_mode = "bubble"
             self._history_rows = []
-            self._render_bubble(records[-1])
+            record = self._current_bubble_record()
+            if record is not None:
+                self._render_bubble(record)
         self._layout_controls()
         self._apply_geometry()
+        self._idle_view_key = self._idle_view_signature()
+
+    def _current_bubble_record(self) -> Mapping[str, Any] | None:
+        if not self._records:
+            return None
+        if self._active_token is not None:
+            record = self._token_to_record.get(self._active_token)
+            if record is not None:
+                return record
+        if (
+            self._display_record is not None
+            and self._token_for_record(self._display_record) is not None
+        ):
+            return self._display_record
+        self._display_record = self._records[-1]
+        self._active_token = self._token_for_record(self._display_record)
+        return self._display_record
 
     def _render_placeholder(self) -> None:
         text = self._placeholder_text or DEFAULT_PLACEHOLDER
@@ -1023,8 +1408,29 @@ class ThoughtOverlay(QWidget):
     def _render_bubble(self, record: Mapping[str, Any]) -> None:
         inner_left, inner_width = self._text_width()
         thought = self._thought_text(record)
+        idle_stage = self._idle_stage if self.idle_animation_enabled else 0
+
+        label, tag = action_label(record.get("action"))
+        badge_color = ACTION_COLORS.get(tag, ACTION_COLORS["other"])
+        meta_text = format_meta(record)
+        natural_text = thought
+        if idle_stage >= 2 and self._idle_quip_text is not None:
+            label = "思考"
+            badge_color = IDLE_BADGE_COLOR
+            natural_text = self._idle_quip_text
+        if idle_stage >= 3:
+            meta_text = (
+                f"长思考 / 压缩中 · 已等待 {int(self._idle_elapsed)}s"
+            )
+        elif idle_stage >= 1:
+            dots = IDLE_THINK_DOTS[
+                int(self._idle_elapsed / IDLE_DOTS_INTERVAL)
+                % len(IDLE_THINK_DOTS)
+            ]
+            meta_text = f"{meta_text}  · 思考中{dots}"
+
         natural_lines, natural_line_height = _fit_lines(
-            thought, self._body_font, inner_width
+            natural_text, self._body_font, inner_width
         )
         desired = (
             self.OUTER_MARGIN
@@ -1043,7 +1449,7 @@ class ThoughtOverlay(QWidget):
         display_text = (
             self._bubble_text_override
             if self._bubble_text_override is not None
-            else thought
+            else natural_text
         )
         lines, _ = _fit_lines(
             display_text, self._body_font, inner_width, max_text_height
@@ -1053,13 +1459,14 @@ class ThoughtOverlay(QWidget):
         self._content_text_top = text_top
         self._content_lines = lines
 
-        label, tag = action_label(record.get("action"))
-        self._visible_badges = [
-            (label, ACTION_COLORS.get(tag, ACTION_COLORS["other"]))
-        ]
+        self._visible_badges = [(label, badge_color)]
         shown_text = display_text
         self._visible_thought_texts = [shown_text]
-        self._visible_texts = [label, format_meta(record), shown_text]
+        self._visible_texts = [label, meta_text, shown_text]
+        self._bubble_badge_override = (
+            (label, badge_color) if idle_stage >= 1 else None
+        )
+        self._bubble_meta_override = meta_text if idle_stage >= 1 else None
 
     def _render_history(self, records: list[dict[str, Any]]) -> None:
         self._height = self._bounded_height(
@@ -1201,9 +1608,26 @@ class ThoughtOverlay(QWidget):
         return CONTROL_FG
 
     # ------------------------------------------------------------------ 绘制
+    @staticmethod
+    def _scaled_rect_about_center(rect: QRectF, scale: float) -> QRectF:
+        center = rect.center()
+        width = rect.width() * scale
+        height = rect.height() * scale
+        return QRectF(
+            center.x() - width / 2.0,
+            center.y() - height / 2.0,
+            width,
+            height,
+        )
+
     def _draw_background(self, painter: QPainter) -> None:
         body_rect = self._body_rect()
         big_rect, small_rect = self._tail_rects()
+        big_scale, small_scale = self._idle_tail_scales()
+        if big_scale != 1.0:
+            big_rect = self._scaled_rect_about_center(big_rect, big_scale)
+        if small_scale != 1.0:
+            small_rect = self._scaled_rect_about_center(small_rect, small_scale)
 
         _paint_round_shadow(painter, body_rect, float(self.RADIUS))
         _paint_ellipse_shadow(painter, big_rect)
@@ -1221,6 +1645,9 @@ class ThoughtOverlay(QWidget):
 
         mascot_rect = self._mascot_rect()
         if self._mascot_pixmap is not None and mascot_rect is not None:
+            mascot_offset = self._idle_mascot_offset()
+            if mascot_offset:
+                mascot_rect = mascot_rect.translated(0.0, mascot_offset)
             painter.drawPixmap(
                 mascot_rect,
                 self._mascot_pixmap,
@@ -1307,6 +1734,8 @@ class ThoughtOverlay(QWidget):
                     self._content_record,
                     inner_left,
                     self._content_header_y,
+                    badge_override=self._bubble_badge_override,
+                    meta_override=self._bubble_meta_override,
                 )
                 self._paint_lines(
                     painter,
@@ -1349,9 +1778,16 @@ class ThoughtOverlay(QWidget):
         self._expanded = False
         self._clear_typewriter_state()
         self._records.clear()
+        self._record_tokens.clear()
+        self._token_to_record.clear()
+        self._tts_inflight.clear()
+        self._tts_busy = False
+        self._active_token = None
+        self._display_record = None
         self._history_scroll = None
         self._history_target_scroll = None
         self._scroll_timer.stop()
+        self._reset_idle_state()
         self._render()
 
     def _poll_log(self) -> None:
@@ -1372,32 +1808,28 @@ class ThoughtOverlay(QWidget):
                     self._show_placeholder("思路日志已重置，等待新思路…")
                 if records:
                     self._placeholder_text = None
+                    items: list[tuple[dict[str, Any], int]] = []
                     for record in records:
-                        self._records.append(record)
+                        token = self._bind_record_token(record)
+                        items.append((record, token))
                     self._history_scroll = None
                     self._history_target_scroll = None
                     self._scroll_timer.stop()
                     if first_poll:
                         # 启动时的历史直接显示全文，不播放打字动画，也不朗读。
                         self._clear_typewriter_state()
+                        self._display_record = self._records[-1]
+                        self._active_token = self._token_for_record(
+                            self._display_record
+                        )
                         self._render()
                     else:
-                        self._handle_new_thought(self._records[-1])
-                        self._speak_latest(records)
+                        self._on_new_records(items)
         except Exception:  # noqa: BLE001 - 悬浮窗不得因读日志异常退出
             pass
         finally:
             self._initial_poll_done = True
-
-    def _speak_latest(self, records: list[dict[str, Any]]) -> None:
-        """只对启动后新增的多条记录播报最后一条，且语音异常绝不影响显示。"""
-
-        try:
-            thought = records[-1].get("thought")
-            if isinstance(thought, str) and thought.strip():
-                self._tts.speak(thought)
-        except Exception as exc:  # noqa: BLE001
-            print(f"[thought_overlay] 语音播报调用失败：{exc}", file=sys.stderr, flush=True)
+            self._update_idle_state()
 
     # ------------------------------------------------------------------ 悬停控制条
     def _set_controls_visible(self, visible: bool) -> None:
@@ -1526,18 +1958,22 @@ class ThoughtOverlay(QWidget):
         except Exception as exc:  # noqa: BLE001
             print(f"[thought_overlay] 切换语音失败：{exc}", file=sys.stderr, flush=True)
         if not self._closed:
-            if (
-                self._typewriter_waiting
-                and not self._voice_enabled()
-                and self._typewriter_full_text is not None
-            ):
-                # 等待开播期间手动静音：不再等语音，立刻按默认速度逐字显示。
-                self._begin_typewriter(
-                    self._typewriter_full_text, float(self.typewriter_ms)
-                )
+            self._reset_idle_state()
+            if not self._voice_enabled():
+                # 手动静音：语音线程负责立刻停止；气泡直接追赶到最新记录全文。
+                self._tts_inflight.clear()
+                self._tts_busy = False
+                if self._records:
+                    self._reveal_latest_now()
+                else:
+                    self._clear_typewriter_state()
+                    self._render()
             else:
-                self._layout_controls()
-                self.update()
+                # 从静音恢复：若刚好处于待机垫场，立即回到真实记录。
+                self._render()
+            self._layout_controls()
+            self.update()
+            self._update_idle_state()
 
     def cycle_alpha(self) -> None:
         if self._closed:
@@ -1554,9 +1990,18 @@ class ThoughtOverlay(QWidget):
         # 展开时显示完整历史；切回收起态后直接显示最新一句全文，不重放动画。
         self._clear_typewriter_state()
         self._expanded = not self._expanded
+        if self._records and not self._expanded:
+            current = (
+                self._token_to_record.get(self._active_token)
+                if self._active_token is not None
+                else None
+            )
+            self._display_record = current or self._records[-1]
+            self._active_token = self._token_for_record(self._display_record)
         self._history_scroll = None
         self._history_target_scroll = None
         self._scroll_timer.stop()
+        self._update_idle_state()
         self._render()
 
     def _set_font_size(self, new_size: int) -> None:
@@ -1586,6 +2031,7 @@ class ThoughtOverlay(QWidget):
         self._poll_timer.stop()
         self._hide_timer.stop()
         self._scroll_timer.stop()
+        self._reset_idle_state()
         self._clear_typewriter_state()
         tts = getattr(self, "_tts", None)
         close_tts = getattr(tts, "close", None)

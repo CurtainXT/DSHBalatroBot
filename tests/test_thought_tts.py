@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 import threading
 import time
@@ -84,7 +85,9 @@ def test_overlay_never_speaks_history_but_speaks_new_thought_with_cleaned_text(
         temp_dir=tmp_path,
     )
 
-    def fake_play(path: Path, seq: int, text: str) -> None:
+    def fake_play(
+        path: Path, seq: int, text: str, stop_seq: int | None = None
+    ) -> None:
         played.append(path.read_bytes())
         done.set()
 
@@ -129,6 +132,7 @@ def test_load_settings_defaults_and_enabled_values() -> None:
     assert settings.edge_rate == "+15%"
     assert settings.edge_pitch == "+10Hz"
     assert settings.edge_bypass_proxy is True
+    assert settings.edge_timeout == pytest.approx(8.0)
 
     for value in ("0", "false", "OFF", " off "):
         assert thought_tts.load_settings(
@@ -153,6 +157,7 @@ def test_load_settings_defaults_and_enabled_values() -> None:
             "BALATRO_EDGE_RATE": "+0%",
             "BALATRO_EDGE_PITCH": "+0Hz",
             "BALATRO_EDGE_BYPASS_PROXY": "0",
+            "BALATRO_EDGE_TIMEOUT": "4.5",
         }
     )
     assert configured.fish_model == "s3-pro-free", "默认绝不自动切到付费模型"
@@ -162,6 +167,7 @@ def test_load_settings_defaults_and_enabled_values() -> None:
     assert configured.edge_rate == "+0%"
     assert configured.edge_pitch == "+0Hz"
     assert configured.edge_bypass_proxy is False
+    assert configured.edge_timeout == pytest.approx(4.5)
 
 
 def test_load_settings_volume_clamps_and_falls_back_on_invalid_value(
@@ -193,6 +199,46 @@ def test_load_settings_volume_clamps_and_falls_back_on_invalid_value(
     assert "默认值 80" in error
 
     assert thought_tts.load_settings({"BALATRO_TTS_VOLUME": "95"}).volume == 95
+
+
+def test_load_settings_interrupt_defaults_false_and_accepts_truthy_values() -> None:
+    assert thought_tts.load_settings({}).interrupt is False
+    for value in ("1", "true", "TRUE", "yes", " on "):
+        assert thought_tts.load_settings(
+            {"BALATRO_TTS_INTERRUPT": value}
+        ).interrupt is True
+    for value in ("0", "false", "off", "", "   ", "no", "random"):
+        assert thought_tts.load_settings(
+            {"BALATRO_TTS_INTERRUPT": value}
+        ).interrupt is False
+
+
+def test_load_settings_edge_timeout_uses_positive_float_or_falls_back(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert thought_tts.load_settings({}).edge_timeout == pytest.approx(8.0)
+    assert thought_tts.load_settings(
+        {"BALATRO_EDGE_TIMEOUT": " 3.5 "}
+    ).edge_timeout == pytest.approx(3.5)
+    assert thought_tts.load_settings(
+        {"BALATRO_EDGE_TIMEOUT": "   "}
+    ).edge_timeout == pytest.approx(8.0)
+    assert capsys.readouterr().err == ""
+
+    assert thought_tts.load_settings(
+        {"BALATRO_EDGE_TIMEOUT": "oops"}
+    ).edge_timeout == pytest.approx(8.0)
+    error = capsys.readouterr().err
+    assert "BALATRO_EDGE_TIMEOUT" in error
+    assert "默认值 8.0" in error
+
+    for raw in ("0", "-2.5"):
+        assert thought_tts.load_settings(
+            {"BALATRO_EDGE_TIMEOUT": raw}
+        ).edge_timeout == pytest.approx(8.0)
+    error = capsys.readouterr().err
+    assert "BALATRO_EDGE_TIMEOUT" in error
+    assert "必须为正数" in error
 
 
 def test_synthesize_edge_bypasses_proxy_only_during_synthesis_and_restores_env(
@@ -524,10 +570,14 @@ def test_latest_speech_overwrites_stale_pending(
         Path(output_path).write_bytes(f"audio:{text}".encode("utf-8"))
 
     monkeypatch.setattr(thought_tts, "synthesize_edge", fake_synthesize)
-    settings = thought_tts.TTSSettings(enabled=True, fish_api_key="")
+    settings = thought_tts.TTSSettings(
+        enabled=True, fish_api_key="", interrupt=True
+    )
     tts = thought_tts.ThoughtTTS(settings, temp_dir=tmp_path)
 
-    def fake_play(path: Path, seq: int, text: str) -> None:
+    def fake_play(
+        path: Path, seq: int, text: str, stop_seq: int | None = None
+    ) -> None:
         played.append(path.read_bytes())
         done.set()
 
@@ -556,6 +606,7 @@ class FakeWinMM:
         duration_text: str = "1200",
         fail_time_format: bool = False,
         fail_duration_query: bool = False,
+        auto_stop_polls: int | None = None,
     ) -> None:
         self.commands: list[str] = []
         self.playing = threading.Event()
@@ -564,6 +615,10 @@ class FakeWinMM:
         self.duration_text = duration_text
         self.fail_time_format = fail_time_format
         self.fail_duration_query = fail_duration_query
+        self.auto_stop_polls = auto_stop_polls
+        self.mode_polls = 0
+        self.play_count = 0
+        self.natural_stops = 0
 
     def mciSendStringW(
         self,
@@ -576,6 +631,8 @@ class FakeWinMM:
             self.commands.append(command)
         if command.startswith("play "):
             self.playing.set()
+            self.play_count += 1
+            self.mode_polls = 0
         if command.startswith("setaudio ") and self.fail_setaudio:
             return 263
         if command == "set balatro_tts time format milliseconds":
@@ -585,6 +642,17 @@ class FakeWinMM:
                 return 263
             if buffer is not None:
                 buffer.value = self.duration_text
+            return 0
+        if command == "status balatro_tts mode":
+            if self.auto_stop_polls is not None:
+                self.mode_polls += 1
+                if self.mode_polls >= self.auto_stop_polls:
+                    self.natural_stops += 1
+                    if buffer is not None:
+                        buffer.value = "stopped"
+                    return 0
+            if buffer is not None:
+                buffer.value = "playing"
             return 0
         if command.startswith("status ") and buffer is not None:
             buffer.value = "playing"
@@ -607,6 +675,264 @@ def _write_fake_edge_file(
 def _snapshot_commands(fake_winmm: FakeWinMM) -> list[str]:
     with fake_winmm._lock:
         return list(fake_winmm.commands)
+
+
+def test_playback_default_finishes_current_sentence_then_speaks_latest_pending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_winmm = FakeWinMM(auto_stop_polls=20)
+    monkeypatch.setattr(thought_tts, "winmm", fake_winmm)
+    synth_calls: list[str] = []
+
+    def fake_synthesize(
+        text: str, output_path: str | Path, settings: Any = None
+    ) -> None:
+        synth_calls.append(text)
+        Path(output_path).write_bytes(f"ID3:{text}".encode("utf-8"))
+
+    monkeypatch.setattr(thought_tts, "synthesize_edge", fake_synthesize)
+    tts = thought_tts.ThoughtTTS(
+        thought_tts.TTSSettings(enabled=True, fish_api_key=""), temp_dir=tmp_path
+    )
+    assert tts.settings.interrupt is False
+    try:
+        tts.speak("第一句")
+        assert fake_winmm.playing.wait(2.0), "首句播放没有启动"
+        _wait_until(lambda: fake_winmm.play_count == 1)
+
+        tts.speak("过时的第二句")
+        tts.speak("过时的第三句")
+        tts.speak("最后新句")
+        time.sleep(0.08)
+        # 默认模式不得立刻停掉首句；假 MCI 仍在轮询 playing。
+        assert fake_winmm.natural_stops == 0
+        assert fake_winmm.play_count == 1
+        assert "stop balatro_tts" not in _snapshot_commands(fake_winmm)
+
+        _wait_until(lambda: fake_winmm.play_count == 2, timeout=3.0)
+        # 第二句开播时，第一句必须是通过自然 stopped 结束的（而非被提前 stop）。
+        assert fake_winmm.natural_stops == 1
+        assert synth_calls == ["第一句", "最后新句"]
+        assert len(list(tmp_path.glob("*.mp3"))) == 1
+
+        _wait_until(lambda: fake_winmm.natural_stops == 2, timeout=3.0)
+        _wait_until(lambda: not list(tmp_path.glob("*.mp3")), timeout=2.0)
+        assert synth_calls == ["第一句", "最后新句"]
+        assert fake_winmm.play_count == 2
+    finally:
+        tts.close()
+
+
+def test_interrupt_true_stops_current_playback_when_new_sentence_arrives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_winmm = FakeWinMM()
+    monkeypatch.setattr(thought_tts, "winmm", fake_winmm)
+    synth_calls: list[str] = []
+    played_texts: list[bytes] = []
+
+    def fake_synthesize(
+        text: str, output_path: str | Path, settings: Any = None
+    ) -> None:
+        synth_calls.append(text)
+        Path(output_path).write_bytes(f"ID3:{text}".encode("utf-8"))
+
+    monkeypatch.setattr(thought_tts, "synthesize_edge", fake_synthesize)
+    original_play_file = thought_tts.ThoughtTTS._play_file
+
+    def recording_play_file(
+        self: thought_tts.ThoughtTTS,
+        path: Path,
+        seq: int,
+        text: str,
+        stop_seq: int | None = None,
+    ) -> None:
+        played_texts.append(path.read_bytes())
+        original_play_file(self, path, seq, text, stop_seq)
+
+    monkeypatch.setattr(thought_tts.ThoughtTTS, "_play_file", recording_play_file)
+    tts = thought_tts.ThoughtTTS(
+        thought_tts.TTSSettings(
+            enabled=True, fish_api_key="", interrupt=True
+        ),
+        temp_dir=tmp_path,
+    )
+    try:
+        tts.speak("第一句")
+        assert fake_winmm.playing.wait(2.0), "首句播放没有启动"
+        _wait_until(lambda: fake_winmm.play_count == 1)
+
+        tts.speak("第二句")
+        _wait_until(lambda: fake_winmm.play_count == 2, timeout=2.0)
+        # interrupt=True：首句没有自然 stopped 就被新句立刻打断并切到第二句。
+        assert fake_winmm.natural_stops == 0
+        assert synth_calls == ["第一句", "第二句"]
+        assert played_texts == [b"ID3:\xe7\xac\xac\xe4\xb8\x80\xe5\x8f\xa5", b"ID3:\xe7\xac\xac\xe4\xba\x8c\xe5\x8f\xa5"]
+        assert len(list(tmp_path.glob("*.mp3"))) == 1
+    finally:
+        tts.close()
+
+
+def test_default_mode_does_not_discard_sentence_being_synthesized(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first_synth_started = threading.Event()
+    release_first = threading.Event()
+    latest_played = threading.Event()
+    synth_calls: list[str] = []
+    played: list[str] = []
+    done_events: list[tuple[Any, str]] = []
+
+    def fake_synthesize(
+        text: str, output_path: str | Path, settings: Any = None
+    ) -> None:
+        synth_calls.append(text)
+        if text == "第一句":
+            first_synth_started.set()
+            assert release_first.wait(5.0), "测试门闩未释放"
+        Path(output_path).write_bytes(f"audio:{text}".encode("utf-8"))
+
+    monkeypatch.setattr(thought_tts, "synthesize_edge", fake_synthesize)
+    tts = thought_tts.ThoughtTTS(
+        thought_tts.TTSSettings(enabled=True, fish_api_key="", interrupt=False),
+        temp_dir=tmp_path,
+        on_playback_done=lambda token, reason: done_events.append(
+            (token, reason)
+        ),
+    )
+
+    def fake_play(
+        path: Path, seq: int, text: str, stop_seq: int | None = None
+    ) -> None:
+        played.append(text)
+        if text == "最后一句":
+            latest_played.set()
+
+    tts._play_file = fake_play  # type: ignore[method-assign]
+    try:
+        tts.speak("第一句", token="t1")
+        assert first_synth_started.wait(2.0), "首句没有开始合成"
+        # 第一句还在合成时不断推进请求序号；默认模式不应因此丢掉已出队的首句。
+        tts.speak("第二句", token="t2")
+        tts.speak("第三句", token="t3")
+        tts.speak("最后一句", token="t4")
+        release_first.set()
+        assert latest_played.wait(3.0), "最新一句没有播放"
+        _wait_until(lambda: len(played) == 2)
+        _wait_until(lambda: ("t4", "completed") in done_events)
+        time.sleep(0.08)
+        assert synth_calls == ["第一句", "最后一句"]
+        assert played == ["第一句", "最后一句"]
+        assert done_events == [
+            ("t2", "superseded"),
+            ("t3", "superseded"),
+            ("t1", "completed"),
+            ("t4", "completed"),
+        ]
+        assert not list(tmp_path.glob("*.mp3"))
+    finally:
+        release_first.set()
+        tts.close()
+
+
+def test_edge_timeout_aborts_hung_synthesis_and_continues_with_next_sentence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    first_started = threading.Event()
+    calls: list[str] = []
+    done_events: list[tuple[Any, str]] = []
+
+    class HangingThenFastCommunicate:
+        def __init__(
+            self,
+            text: str,
+            voice: str,
+            *,
+            rate: str | None = None,
+            pitch: str | None = None,
+        ) -> None:
+            self.text = text
+            calls.append(text)
+            if text == "卡住的一句":
+                first_started.set()
+
+        async def save(self, path: str) -> None:
+            if self.text == "卡住的一句":
+                await asyncio.sleep(2.0)
+            Path(path).write_bytes(b"ID3-TIMEOUT-RECOVERY")
+
+    monkeypatch.setattr(
+        thought_tts,
+        "edge_tts",
+        SimpleNamespace(Communicate=HangingThenFastCommunicate),
+    )
+    fake_winmm = FakeWinMM(auto_stop_polls=4)
+    monkeypatch.setattr(thought_tts, "winmm", fake_winmm)
+    tts = thought_tts.ThoughtTTS(
+        thought_tts.TTSSettings(
+            enabled=True, fish_api_key="", edge_timeout=0.08
+        ),
+        temp_dir=tmp_path,
+        on_playback_done=lambda token, reason: done_events.append(
+            (token, reason)
+        ),
+    )
+    try:
+        tts.speak("卡住的一句", token="slow-1")
+        assert first_started.wait(2.0), "卡住的合成没有开始"
+        started = time.monotonic()
+        tts.speak("下一句", token="slow-2")
+        assert fake_winmm.playing.wait(2.0), "超时后没有继续播放下一句"
+        assert time.monotonic() - started < 1.5
+        _wait_until(lambda: fake_winmm.natural_stops == 1, timeout=3.0)
+        _wait_until(lambda: ("slow-2", "completed") in done_events)
+        assert done_events[:2] == [
+            ("slow-1", "error"),
+            ("slow-2", "completed"),
+        ]
+        _wait_until(lambda: not list(tmp_path.glob("*.mp3")), timeout=2.0)
+        assert calls == ["卡住的一句", "下一句"]
+        assert tts._thread is not None and tts._thread.is_alive()
+        error = capsys.readouterr().err
+        assert "edge-tts 合成失败" in error
+        assert "超时" in error
+        commands = _snapshot_commands(fake_winmm)
+        assert commands.count("play balatro_tts") == 1
+    finally:
+        tts.close()
+
+
+def test_playback_callbacks_deliver_token_start_and_completed_done(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_winmm = FakeWinMM(auto_stop_polls=4, duration_text="900")
+    monkeypatch.setattr(thought_tts, "winmm", fake_winmm)
+    monkeypatch.setattr(thought_tts, "synthesize_edge", _write_fake_edge_file)
+    events: list[tuple[Any, ...]] = []
+    tts = thought_tts.ThoughtTTS(
+        thought_tts.TTSSettings(enabled=True, fish_api_key="", volume=80),
+        temp_dir=tmp_path,
+        on_playback_start=lambda token, text, duration_ms: events.append(
+            ("start", token, text, duration_ms)
+        ),
+        on_playback_done=lambda token, reason: events.append(
+            ("done", token, reason)
+        ),
+    )
+    try:
+        tts.speak("完成回调测试", token="rec-ok")
+        _wait_until(
+            lambda: ("done", "rec-ok", "completed") in events, timeout=3.0
+        )
+        assert events[:2] == [
+            ("start", "rec-ok", "完成回调测试", 900),
+            ("done", "rec-ok", "completed"),
+        ]
+        _wait_until(lambda: not list(tmp_path.glob("*.mp3")), timeout=2.0)
+    finally:
+        tts.close()
 
 
 def test_mci_volume_is_applied_before_play_and_updated_mid_playback(
@@ -722,7 +1048,7 @@ def test_playback_start_callback_reports_duration_after_play(
     fake_winmm = FakeWinMM(duration_text="1650")
     monkeypatch.setattr(thought_tts, "winmm", fake_winmm)
     monkeypatch.setattr(thought_tts, "synthesize_edge", _write_fake_edge_file)
-    observed: list[tuple[str, int | None, list[str]]] = []
+    observed: list[tuple[Any, str, int | None, list[str]]] = []
     tts = thought_tts.ThoughtTTS(
         thought_tts.TTSSettings(enabled=True, fish_api_key="", volume=80),
         temp_dir=tmp_path,
@@ -730,15 +1056,16 @@ def test_playback_start_callback_reports_duration_after_play(
 
     # 支持实例化后设置回调。
     tts.on_playback_start = (
-        lambda text, duration_ms: observed.append(
-            (text, duration_ms, _snapshot_commands(fake_winmm))
+        lambda token, text, duration_ms: observed.append(
+            (token, text, duration_ms, _snapshot_commands(fake_winmm))
         )
     )
     try:
-        tts.speak("声画同步测试")
+        tts.speak("声画同步测试", token="rec-1")
         assert fake_winmm.playing.wait(2.0), "播放没有启动"
         _wait_until(lambda: len(observed) == 1)
-        text, duration_ms, commands_at_start = observed[0]
+        token, text, duration_ms, commands_at_start = observed[0]
+        assert token == "rec-1"
         assert text == "声画同步测试"
         assert duration_ms == 1650
         assert "play balatro_tts" in commands_at_start
@@ -780,19 +1107,19 @@ def test_duration_query_failure_reports_none_and_does_not_block_playback(
     fake_winmm = FakeWinMM(**fake_kwargs)
     monkeypatch.setattr(thought_tts, "winmm", fake_winmm)
     monkeypatch.setattr(thought_tts, "synthesize_edge", _write_fake_edge_file)
-    observed: list[tuple[str, int | None]] = []
+    observed: list[tuple[Any, str, int | None]] = []
     tts = thought_tts.ThoughtTTS(
         thought_tts.TTSSettings(enabled=True, fish_api_key=""),
         temp_dir=tmp_path,
-        on_playback_start=lambda text, duration_ms: observed.append(
-            (text, duration_ms)
+        on_playback_start=lambda token, text, duration_ms: observed.append(
+            (token, text, duration_ms)
         ),
     )
     try:
-        tts.speak("时长查询失败也不阻断")
+        tts.speak("时长查询失败也不阻断", token="rec-2")
         assert fake_winmm.playing.wait(2.0), "时长查询失败不应阻断 play"
         _wait_until(lambda: len(observed) == 1)
-        assert observed == [("时长查询失败也不阻断", None)]
+        assert observed == [("rec-2", "时长查询失败也不阻断", None)]
         commands = _snapshot_commands(fake_winmm)
         assert (
             commands.index("set balatro_tts time format milliseconds")
@@ -815,7 +1142,9 @@ def test_playback_callback_exception_is_logged_without_stopping_playback(
     monkeypatch.setattr(thought_tts, "synthesize_edge", _write_fake_edge_file)
     calls = 0
 
-    def broken_callback(text: str, duration_ms: int | None) -> None:
+    def broken_callback(
+        token: Any, text: str, duration_ms: int | None
+    ) -> None:
         nonlocal calls
         calls += 1
         raise RuntimeError("回调故障")
@@ -826,7 +1155,7 @@ def test_playback_callback_exception_is_logged_without_stopping_playback(
         on_playback_start=broken_callback,
     )
     try:
-        tts.speak("回调异常不阻断")
+        tts.speak("回调异常不阻断", token="rec-3")
         assert fake_winmm.playing.wait(2.0)
         _wait_until(lambda: calls == 1)
         _wait_until(
@@ -846,13 +1175,18 @@ def test_mute_stops_current_playback_and_cleans_temp_file(
     fake_winmm = FakeWinMM()
     monkeypatch.setattr(thought_tts, "winmm", fake_winmm)
     monkeypatch.setattr(thought_tts, "synthesize_edge", _write_fake_edge_file)
+    done_events: list[tuple[Any, str]] = []
     tts = thought_tts.ThoughtTTS(
         thought_tts.TTSSettings(enabled=True, fish_api_key=""),
         temp_dir=tmp_path,
+        on_playback_done=lambda token, reason: done_events.append(
+            (token, reason)
+        ),
     )
     try:
-        tts.speak("开始播放")
+        tts.speak("开始播放", token="mute-active")
         assert fake_winmm.playing.wait(2.0), "播放没有启动"
+        tts.speak("静音后不应播出", token="mute-pending")
 
         started = time.monotonic()
         assert tts.toggle() is False
@@ -867,6 +1201,10 @@ def test_mute_stops_current_playback_and_cleans_temp_file(
         assert fake_winmm.commands[0].startswith("open ")
         assert fake_winmm.commands[0].endswith(" alias balatro_tts")
         assert "play balatro_tts" in fake_winmm.commands
+        _wait_until(
+            lambda: {("mute-active", "stopped"), ("mute-pending", "stopped")}
+            <= set(done_events)
+        )
         _wait_until(lambda: not list(tmp_path.glob("*.mp3")))
     finally:
         tts.close()
@@ -878,12 +1216,16 @@ def test_close_interrupts_playback_and_joins_worker(
     fake_winmm = FakeWinMM()
     monkeypatch.setattr(thought_tts, "winmm", fake_winmm)
     monkeypatch.setattr(thought_tts, "synthesize_edge", _write_fake_edge_file)
+    done_events: list[tuple[Any, str]] = []
     tts = thought_tts.ThoughtTTS(
         thought_tts.TTSSettings(enabled=True, fish_api_key=""),
         temp_dir=tmp_path,
+        on_playback_done=lambda token, reason: done_events.append(
+            (token, reason)
+        ),
     )
     try:
-        tts.speak("关闭即打断")
+        tts.speak("关闭即打断", token="close-active")
         assert fake_winmm.playing.wait(2.0), "播放没有启动"
         started = time.monotonic()
         tts.close()
@@ -891,6 +1233,7 @@ def test_close_interrupts_playback_and_joins_worker(
         assert tts._thread is not None and not tts._thread.is_alive()
         assert "stop balatro_tts" in fake_winmm.commands
         assert "close balatro_tts" in fake_winmm.commands
+        assert ("close-active", "stopped") in done_events
         _wait_until(lambda: not list(tmp_path.glob("*.mp3")))
     finally:
         tts.close()
