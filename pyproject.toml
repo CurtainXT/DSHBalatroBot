@@ -8,9 +8,11 @@ version = "0.1.0"
 description = "MCP server exposing the BalatroBot JSON-RPC API to DSH."
 requires-python = ">=3.10"
 dependencies = [
+    "edge-tts==7.4.2",
     "fastmcp==4.1.8",
     "httpx==0.29.0",
     "pydantic==2.14.4",
+    "PySide6==6.12.1",
 ]
 
 [project.optional-dependencies]
@@ -27,6 +29,8 @@ py-modules = [
     "mock_rpc",
     "run_notes",
     "thought_log",
+    "thought_overlay",
+    "thought_tts",
 ]
 
 [tool.pytest.ini_options]

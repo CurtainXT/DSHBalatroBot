@@ -2,13 +2,18 @@ from __future__ import annotations
 
 import json
 import re
+import struct
 import subprocess
 import sys
+import time
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from PySide6.QtCore import QPoint, QRect, Qt
 
 import balatro_mcp
 import thought_log
@@ -25,6 +30,32 @@ def _read_records(path: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
 
+def _overlay_thought_texts(overlay: Any) -> list[str]:
+    return list(overlay._visible_thought_texts)
+
+
+def _solid_png(width: int, height: int, rgba: tuple[int, int, int, int]) -> bytes:
+    """生成纯色 PNG，避免测试依赖本机 Tk 的 PNG 写入实现（偶发原生异常）。"""
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        body = kind + data
+        return (
+            struct.pack(">I", len(data))
+            + body
+            + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+        )
+
+    raw = b"".join(
+        b"\x00" + bytes(rgba) * width for _ in range(height)
+    )
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(raw))
+        + chunk(b"IEND", b"")
+    )
+
+
 @pytest.fixture
 def overlay_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """重置一次性开关与相关环境变量。
@@ -36,6 +67,15 @@ def overlay_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(thought_log, "_auto_overlay_attempted", False)
     monkeypatch.delenv("MOCK_MODE", raising=False)
     monkeypatch.delenv("BALATRO_AUTO_OVERLAY", raising=False)
+
+
+@pytest.fixture(autouse=True)
+def disable_real_tts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """测试套件不得联网或真实发声；语音路径用显式替身验证。"""
+
+    monkeypatch.setenv("BALATRO_TTS_ENABLED", "0")
+    monkeypatch.setenv("BALATRO_TYPEWRITER_MS", "0")
+    monkeypatch.delenv("FISH_API_KEY", raising=False)
 
 
 def test_thought_log_path_uses_default_and_env(
@@ -344,6 +384,13 @@ def test_format_thought_and_action_labels() -> None:
     )
     assert text == "[01:22:15 A3·R6 出牌] 手牌已有黑桃同花， 直接打出"
     assert "A?·R?" in thought_overlay.format_thought({"action": "shop:buy", "thought": "x"})
+    assert (
+        thought_overlay.format_meta(
+            {"ts": "01:22:15", "ante": 3, "round": 6}
+        )
+        == "A3·R6 · 01:22:15"
+    )
+    assert thought_overlay.format_meta({}) == "A?·R? · --:--:--"
 
 
 def test_log_tail_incremental_partial_reset_and_missing(tmp_path: Path) -> None:
@@ -405,41 +452,1087 @@ def test_log_tail_incremental_partial_reset_and_missing(tmp_path: Path) -> None:
     assert [record["thought"] for record in records] == ["重生"]
 
 
-def test_thought_overlay_tk_smoke(tmp_path: Path) -> None:
-    tk = pytest.importorskip("tkinter")
-    try:
-        root = tk.Tk()
-    except tk.TclError as exc:  # pragma: no cover - 无图形显示环境
-        pytest.skip(f"Tk 不可用: {exc}")
-        return
-    root.withdraw()
+def _wait_until_qt(qt_app: Any, predicate: Any, timeout: float = 2.5) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        qt_app.processEvents()
+        if predicate():
+            return
+        time.sleep(0.01)
+    qt_app.processEvents()
+    raise AssertionError("等待 Qt 条件超时")
+
+
+class _FakeScreen:
+    def __init__(self, available: QRect) -> None:
+        self._available = QRect(available)
+
+    def availableGeometry(self) -> QRect:
+        return QRect(self._available)
+
+
+def _click_control(overlay: Any, qt_app: Any, key: str) -> None:
+    overlay._show_controls()
+    qt_app.processEvents()
+    box = overlay._control_boxes[key]
+    event = SimpleNamespace(
+        x=box.center().x(),
+        y=box.center().y(),
+        x_root=0,
+        y_root=0,
+    )
+    assert overlay._on_press(event) == "break"
+    qt_app.processEvents()
+
+
+def test_thought_overlay_qt_smoke(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt_app: Any
+) -> None:
     path = tmp_path / "live_thoughts.jsonl"
-    overlay = thought_overlay.ThoughtOverlay(root, path)
+    overlay = thought_overlay.ThoughtOverlay(qt_app, path)
     try:
-        root.update_idletasks()
-        assert root.overrideredirect()
-        assert root.attributes("-topmost") == 1
-        assert float(root.attributes("-alpha")) == pytest.approx(0.84)
+        overlay.show()
+        qt_app.processEvents()
+
+        flags = overlay.windowFlags()
+        assert flags & Qt.WindowType.FramelessWindowHint
+        assert flags & Qt.WindowType.WindowStaysOnTopHint
+        assert flags & Qt.WindowType.Tool
+        assert overlay.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        assert overlay._window_opacity == pytest.approx(1.0)
+        assert overlay.windowOpacity() == pytest.approx(1.0)
+        assert thought_overlay.ThoughtOverlay.ALPHA_LEVELS == (1.0, 0.92, 0.80)
+        assert overlay._mascot_pixmap is None
+        assert overlay._mascot_photo is None
+        assert overlay.display_mode == "collapsed"
+        assert "等待第一句思路" in overlay.visible_text()
+        assert overlay._layout_mode == "placeholder"
+        assert overlay._width == overlay.WIDTH == 420
+        assert overlay.MIN_HEIGHT <= overlay._height <= overlay.COLLAPSED_MAX_HEIGHT
+        assert overlay._y + overlay._height == overlay._anchor_bottom
+        assert overlay._y >= 0
+        assert overlay.OUTER_MARGIN >= 14
+        assert overlay.OUTLINE_WIDTH == pytest.approx(3.0)
+
+        image = overlay.grab().toImage()
+        assert image.hasAlphaChannel()
+        assert image.pixelColor(0, 0).alpha() == 0
+        body = overlay._body_rect()
+        opaque = image.pixelColor(int(body.center().x()), int(body.center().y()))
+        assert opaque.alpha() == 255
+
         overlay.cycle_alpha()
-        assert float(root.attributes("-alpha")) == pytest.approx(0.92)
+        assert overlay._window_opacity == pytest.approx(0.92)
+        assert overlay.windowOpacity() == pytest.approx(0.92, abs=0.01)
+        overlay.cycle_alpha()
+        assert overlay._window_opacity == pytest.approx(0.80)
+        overlay.cycle_alpha()
+        assert overlay._window_opacity == pytest.approx(1.0)
+
         overlay.toggle_topmost()
-        assert root.attributes("-topmost") == 0
+        assert overlay._topmost is False
+        assert not (overlay.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
+        assert overlay.isVisible()
         overlay.toggle_topmost()
-        assert root.attributes("-topmost") == 1
+        assert overlay._topmost is True
+        assert overlay.windowFlags() & Qt.WindowType.WindowStaysOnTopHint
+        assert overlay.isVisible()
+
         overlay.increase_font()
+        assert overlay._font_size == overlay.BASE_FONT_SIZE + 1
         overlay.decrease_font()
         overlay.decrease_font()
-        overlay.clear_view()
-        assert "屏幕已清空" in overlay.text.get("1.0", "end")
+        assert overlay._font_size == overlay.BASE_FONT_SIZE - 1
+        for _ in range(30):
+            overlay.increase_font()
+        assert overlay._font_size == overlay.MAX_FONT_SIZE == 18
+        for _ in range(30):
+            overlay.decrease_font()
+        assert overlay._font_size == overlay.MIN_FONT_SIZE == 9
+        overlay._set_font_size(overlay.BASE_FONT_SIZE)
+        assert overlay._font_size == overlay.BASE_FONT_SIZE == 11
+
+        assert overlay._controls_visible is False
+        overlay._show_controls()
+        qt_app.processEvents()
+        assert overlay._controls_visible is True
+        assert overlay._control_labels == {
+            "pin": "置顶",
+            "alpha": "透明",
+            "mode": "展开",
+            "voice": "静音",
+            "volume_down": "音-",
+            "volume_up": "音+",
+            "minus": "A-",
+            "plus": "A+",
+            "clear": "清空",
+            "close": "×",
+        }
+        assert set(overlay._control_boxes) == set(overlay._control_labels)
+        assert overlay._control_bar_rect.right() <= overlay._width - overlay.OUTER_MARGIN
+        ordered_boxes = [
+            overlay._control_boxes[key] for key in overlay._control_labels
+        ]
+        assert all(
+            box.left() >= overlay._control_bar_rect.left()
+            and box.right() <= overlay._control_bar_rect.right()
+            for box in ordered_boxes
+        )
+        assert all(
+            left.right() < right.left()
+            for left, right in zip(ordered_boxes, ordered_boxes[1:])
+        )
+        assert overlay._control_foreground("pin") == thought_overlay.CONTROL_ACTIVE
+        assert overlay._control_foreground("minus") == thought_overlay.CONTROL_FG
+
+        monkeypatch.setattr(overlay, "_cursor_global_pos", lambda: QPoint(0, 0))
+        overlay._hide_timer.start(overlay.HIDE_DELAY_MS)
+        assert overlay._hide_timer.isActive()
+        _wait_until_qt(qt_app, lambda: not overlay._controls_visible, timeout=2.0)
+        assert overlay._hide_timer.isActive() is False
+
+        monkeypatch.setattr(
+            overlay,
+            "_cursor_global_pos",
+            lambda: QPoint(overlay._x + 20, overlay._y + 20),
+        )
+        overlay._show_controls()
+        overlay._schedule_hide_controls()
+        overlay._hide_controls_if_outside()
+        assert overlay._controls_visible is True
+        overlay._cancel_hide_job()
+        assert overlay._hide_timer.isActive() is False
 
         assert thought_log.append_thought(
-            "shop:buy", "买下优惠券", ante=2, round_num=4, path=path
+            "shop_action", "买下优惠券", ante=2, round_num=4, path=path
         )
         overlay._poll_log()
-        root.update_idletasks()
-        content = overlay.text.get("1.0", "end")
-        assert "A2·R4 商店" in content
-        assert "买下优惠券" in content
+        qt_app.processEvents()
+        content = overlay.visible_text()
+        assert "A2·R4 · " in content
+        assert _overlay_thought_texts(overlay) == ["买下优惠券"]
+        assert ("商店", thought_overlay.ACTION_COLORS["shop"]) in overlay._visible_badges
+        assert overlay.display_mode == "collapsed"
+
+        assert thought_log.append_thought(
+            "discard_cards", "换掉两张杂牌", ante=2, round_num=4, path=path
+        )
+        overlay._poll_log()
+        qt_app.processEvents()
+        assert _overlay_thought_texts(overlay) == ["换掉两张杂牌"]
+        assert "买下优惠券" not in overlay.visible_text()
+        collapsed_height = overlay._height
+        collapsed_y = overlay._y
+        collapsed_bottom = overlay._y + overlay._height
+        assert collapsed_bottom == overlay._anchor_bottom
+        assert collapsed_height <= overlay.COLLAPSED_MAX_HEIGHT
+
+        _click_control(overlay, qt_app, "mode")
+        assert overlay.display_mode == "expanded"
+        assert _overlay_thought_texts(overlay) == ["买下优惠券", "换掉两张杂牌"]
+        expanded_y = overlay._y
+        assert overlay._y + overlay._height == collapsed_bottom
+        assert overlay._height == overlay.EXPANDED_HEIGHT
+        assert expanded_y < collapsed_y
+        assert overlay._control_labels["mode"] == "收起"
+        assert "买下优惠券" in overlay.visible_text()
+        assert "换掉两张杂牌" in overlay.visible_text()
+
+        _click_control(overlay, qt_app, "mode")
+        assert overlay.display_mode == "collapsed"
+        assert overlay._y + overlay._height == collapsed_bottom
+        assert overlay._y > expanded_y
+        assert _overlay_thought_texts(overlay) == ["换掉两张杂牌"]
+        assert overlay._control_labels["mode"] == "展开"
+
+        collapsed_y = overlay._y
+        overlay._show_controls()
+        qt_app.processEvents()
+        event = SimpleNamespace(x=100, y=55, x_root=0, y_root=0)
+        assert overlay._control_at(100, 55) is None
+        assert overlay._in_grip(100, 55) is False
+        assert overlay._on_double_click(event) == "break"
+        qt_app.processEvents()
+        assert overlay.display_mode == "expanded"
+        assert overlay._y + overlay._height == collapsed_bottom
+        assert overlay._y < collapsed_y
+        overlay._show_controls()
+        qt_app.processEvents()
+        assert overlay._on_double_click(event) == "break"
+        qt_app.processEvents()
+        assert overlay.display_mode == "collapsed"
+        assert overlay._y + overlay._height == collapsed_bottom
+
+        overlay._show_controls()
+        qt_app.processEvents()
+        alpha_box = overlay._control_boxes["alpha"]
+        overlay._on_double_click(
+            SimpleNamespace(
+                x=alpha_box.center().x(),
+                y=alpha_box.center().y(),
+                x_root=0,
+                y_root=0,
+            )
+        )
+        assert overlay._window_opacity == pytest.approx(1.0)  # 双击按钮不得重复触发
+
+        _click_control(overlay, qt_app, "clear")
+        assert "等待第一句思路" in overlay.visible_text()
+        assert len(overlay._records) == 0
+        assert overlay.display_mode == "collapsed"
+        # “清空”只清屏幕，不删除日志文件；重新轮询不会复活旧记录。
+        overlay._poll_log()
+        qt_app.processEvents()
+        assert _overlay_thought_texts(overlay) == []
+    finally:
+        if not overlay._closed:
+            overlay.close()
+
+
+def test_thought_overlay_qt_expands_within_current_screen_and_preserves_bottom(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt_app: Any
+) -> None:
+    path = tmp_path / "live_thoughts.jsonl"
+    overlay = thought_overlay.ThoughtOverlay(qt_app, path)
+    try:
+        overlay.show()
+        qt_app.processEvents()
+        assert thought_log.append_thought(
+            "play_cards", "第一句", ante=3, round_num=8, path=path
+        )
+        assert thought_log.append_thought(
+            "shop_action", "第二句", ante=3, round_num=8, path=path
+        )
+        overlay._poll_log()
+        qt_app.processEvents()
+        overlay._show_controls()
+        qt_app.processEvents()
+
+        desktop = QRect(-1920, -300, 5760, 1440)
+        monkeypatch.setattr(
+            thought_overlay, "virtual_desktop_rect", lambda: QRect(desktop)
+        )
+        overlay._x = 2400
+        overlay._anchor_bottom = 960
+        overlay._apply_geometry()
+        qt_app.processEvents()
+        assert overlay._y + overlay._height == 960
+
+        right_screen = _FakeScreen(QRect(1920, 40, 1920, 1000))
+        screen_calls: list[tuple[float, float]] = []
+
+        def fake_screen_at(point: QPoint) -> _FakeScreen:
+            screen_calls.append((float(point.x()), float(point.y())))
+            return right_screen
+
+        monkeypatch.setattr(overlay, "_screen_at", fake_screen_at)
+        overlay.toggle_mode()
+        qt_app.processEvents()
+        assert overlay.display_mode == "expanded"
+        assert overlay._height == overlay.EXPANDED_HEIGHT
+        assert overlay._y + overlay._height == 960
+        assert overlay._y >= 40
+        assert overlay._x == 2400
+        assert screen_calls
+        assert screen_calls[0][0] == overlay._x + overlay._width // 2
+        assert screen_calls[0][1] == 959
+
+        overlay.toggle_mode()
+        qt_app.processEvents()
+        assert overlay.display_mode == "collapsed"
+
+        left_screen = _FakeScreen(QRect(-1920, -300, 1920, 1040))
+        monkeypatch.setattr(overlay, "_screen_at", lambda point: left_screen)
+        overlay._x = -1600
+        overlay._anchor_bottom = -180
+        overlay._apply_geometry()
+        qt_app.processEvents()
+        overlay.toggle_mode()
+        qt_app.processEvents()
+        assert overlay.display_mode == "expanded"
+        assert overlay._x == -1600
+        assert overlay._y == -300
+        assert overlay._height == 120
+        assert overlay._y + overlay._height == -180
+    finally:
+        if not overlay._closed:
+            overlay.close()
+
+
+def test_thought_overlay_qt_history_caps_at_50_and_scrolls_smoothly(
+    tmp_path: Path, qt_app: Any
+) -> None:
+    path = tmp_path / "live_thoughts.jsonl"
+    for index in range(55):
+        assert thought_log.append_thought(
+            "shop_action", f"批次 {index}", ante=1, round_num=1, path=path
+        )
+    overlay = thought_overlay.ThoughtOverlay(qt_app, path)
+    try:
+        overlay.show()
+        overlay._poll_log()
+        qt_app.processEvents()
+        assert len(overlay._records) == 50
+        assert overlay._records[0]["thought"] == "批次 5"
+        assert _overlay_thought_texts(overlay) == ["批次 54"]
+
+        _click_control(overlay, qt_app, "mode")
+        assert overlay.display_mode == "expanded"
+        assert overlay._history_max_scroll > 0
+        assert overlay._history_scroll == pytest.approx(overlay._history_max_scroll)
+        before_scroll = float(overlay._history_scroll or 0.0)
+        before_texts = list(overlay._visible_thought_texts)
+        assert "批次 54" in before_texts
+        assert "批次 5" not in before_texts
+
+        assert overlay._on_mousewheel(SimpleNamespace(delta=120)) == "break"
+        assert overlay._scroll_timer.isActive()
+        _wait_until_qt(qt_app, lambda: not overlay._scroll_timer.isActive())
+        assert overlay._history_scroll == pytest.approx(before_scroll - 48.0)
+        assert overlay._visible_thought_texts != before_texts
+
+        assert overlay._on_mousewheel(SimpleNamespace(delta=-120)) == "break"
+        _wait_until_qt(qt_app, lambda: not overlay._scroll_timer.isActive())
+        assert overlay._history_scroll == pytest.approx(before_scroll)
+        assert overlay._visible_thought_texts == before_texts
+    finally:
+        if not overlay._closed:
+            overlay.close()
+
+
+def test_thought_overlay_qt_mascot_and_width_resize(
+    tmp_path: Path, qt_app: Any
+) -> None:
+    path = tmp_path / "live_thoughts.jsonl"
+    mascot_path = tmp_path / "mascot.png"
+    mascot_path.write_bytes(_solid_png(16, 16, (34, 197, 94, 255)))
+    overlay = thought_overlay.ThoughtOverlay(qt_app, path, mascot=mascot_path)
+    try:
+        overlay.show()
+        qt_app.processEvents()
+        assert overlay._mascot_pixmap is not None, overlay._mascot_load_error
+        assert overlay._mascot_pixmap.isNull() is False
+        assert overlay._mascot_photo is overlay._mascot_pixmap
+        assert overlay._mascot_path == mascot_path
+        mascot_rect = overlay._mascot_rect()
+        assert mascot_rect is not None
+        assert mascot_rect.right() <= overlay._width - overlay.OUTER_MARGIN
+        start_width = overlay._width
+
+        overlay._show_controls()
+        qt_app.processEvents()
+        press = SimpleNamespace(x=overlay._width - 5, y=overlay._height - 5, x_root=500, y_root=300)
+        assert overlay._on_press(press) == "break"
+        assert overlay._drag_mode == "resize"
+        assert overlay._on_drag(SimpleNamespace(x_root=460, y_root=300)) == "break"
+        qt_app.processEvents()
+        assert overlay._width == max(overlay.MIN_WIDTH, start_width - 40)
+        assert overlay._mascot_pixmap is not None
+        resized_rect = overlay._mascot_rect()
+        assert resized_rect is not None
+        assert resized_rect.right() <= overlay._width - overlay.OUTER_MARGIN
+        overlay._on_release(SimpleNamespace())
+        assert overlay._drag_mode is None
+    finally:
+        if not overlay._closed:
+            overlay.close()
+
+
+def test_thought_overlay_qt_drag_supports_negative_and_right_monitor_coordinates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qt_app: Any
+) -> None:
+    path = tmp_path / "live_thoughts.jsonl"
+    overlay = thought_overlay.ThoughtOverlay(qt_app, path)
+    try:
+        overlay.show()
+        qt_app.processEvents()
+        desktop = QRect(-1920, -1080, 5760, 2160)
+        monkeypatch.setattr(
+            thought_overlay, "virtual_desktop_rect", lambda: QRect(desktop)
+        )
+
+        def drag_to(target_x: int, target_y: int) -> None:
+            press_x = overlay._x + 80
+            press_y = overlay._y + 40
+            press = SimpleNamespace(
+                x=80, y=40, x_root=press_x, y_root=press_y
+            )
+            assert overlay._on_press(press) == "break"
+            assert overlay._drag_mode == "move"
+            drag = SimpleNamespace(
+                x_root=target_x + overlay._move_dx,
+                y_root=target_y + overlay._move_dy,
+            )
+            assert overlay._on_drag(drag) == "break"
+            qt_app.processEvents()
+            assert overlay._on_release(SimpleNamespace()) == "break"
+            assert (overlay._x, overlay._y) == (target_x, target_y)
+            assert overlay.geometry().x() == target_x
+            assert overlay.geometry().y() == target_y
+            assert overlay._y + overlay._height == overlay._anchor_bottom
+
+        drag_to(-600, -50)
+        assert overlay._x < 0 and overlay._y < 0
+        drag_to(2150, 400)
+        assert overlay._x > 1920
+        assert overlay.geometry().x() == 2150
+
+        press_x = overlay._x + 80
+        press_y = overlay._y + 40
+        assert overlay._on_press(
+            SimpleNamespace(x=80, y=40, x_root=press_x, y_root=press_y)
+        ) == "break"
+        assert overlay._on_drag(
+            SimpleNamespace(x_root=-10000, y_root=10000)
+        ) == "break"
+        assert overlay._on_release(SimpleNamespace()) == "break"
+        assert overlay._x == desktop.x() - overlay._width + overlay.MIN_VISIBLE_WIDTH
+        assert overlay._y == desktop.y() + desktop.height() - overlay.MIN_VISIBLE_HEIGHT
+        assert overlay._x < 0
+    finally:
+        if not overlay._closed:
+            overlay.close()
+
+
+def test_thought_overlay_qt_voice_only_speaks_new_records_and_button_mutes(
+    tmp_path: Path, qt_app: Any
+) -> None:
+    class FakeTTS:
+        def __init__(self) -> None:
+            self.enabled = True
+            self.volume = 80
+            self.spoken: list[str] = []
+            self.toggles = 0
+            self.volume_adjustments: list[int] = []
+            self.closed = 0
+
+        def speak(self, text: str) -> None:
+            self.spoken.append(text)
+
+        def toggle(self) -> bool:
+            self.enabled = not self.enabled
+            self.toggles += 1
+            return self.enabled
+
+        def set_enabled(self, enabled: bool) -> None:
+            self.enabled = bool(enabled)
+
+        def set_volume(self, value: int) -> int:
+            self.volume = max(0, min(100, int(value)))
+            return self.volume
+
+        def adjust_volume(self, delta: int) -> int:
+            self.volume_adjustments.append(int(delta))
+            return self.set_volume(self.volume + int(delta))
+
+        def close(self) -> None:
+            self.closed += 1
+            self.enabled = False
+
+    path = tmp_path / "live_thoughts.jsonl"
+    tts = FakeTTS()
+    assert thought_log.append_thought(
+        "select_blind", "历史旧句", ante=1, round_num=1, path=path
+    )
+    overlay = thought_overlay.ThoughtOverlay(qt_app, path, tts=tts)
+    try:
+        overlay.show()
+        overlay._poll_log()
+        qt_app.processEvents()
+        assert tts.spoken == []
+        assert _overlay_thought_texts(overlay) == ["历史旧句"]
+
+        assert thought_log.append_thought(
+            "play_cards", "新一句", ante=2, round_num=3, path=path
+        )
+        overlay._poll_log()
+        qt_app.processEvents()
+        assert tts.spoken == ["新一句"]
+
+        overlay._show_controls()
+        qt_app.processEvents()
+        assert overlay._control_foreground("voice") == thought_overlay.CONTROL_ACTIVE
+        assert overlay._control_labels["voice"] == "语音80%"
+        _click_control(overlay, qt_app, "voice")
+        assert tts.enabled is False
+        assert tts.toggles == 1
+        assert overlay._control_foreground("voice") == thought_overlay.CONTROL_FG
+        assert overlay._control_labels["voice"] == "静音"
+        _click_control(overlay, qt_app, "voice")
+        assert tts.enabled is True
+        assert tts.toggles == 2
+        assert overlay._control_foreground("voice") == thought_overlay.CONTROL_ACTIVE
+        assert overlay._control_labels["voice"] == "语音80%"
+
+        overlay.close()
+        assert tts.closed == 1
+        assert tts.enabled is False
+    finally:
+        if not overlay._closed:
+            overlay.close()
+
+
+def test_thought_overlay_qt_volume_controls_labels_mute_and_voice_wheel(
+    tmp_path: Path, qt_app: Any
+) -> None:
+    class FakeTTS:
+        def __init__(self) -> None:
+            self.enabled = True
+            self.volume = 95
+            self.volume_adjustments: list[int] = []
+
+        def speak(self, text: str) -> None:
+            pass
+
+        def toggle(self) -> bool:
+            self.enabled = not self.enabled
+            return self.enabled
+
+        def set_enabled(self, enabled: bool) -> None:
+            self.enabled = bool(enabled)
+
+        def set_volume(self, value: int) -> int:
+            self.volume = max(0, min(100, int(value)))
+            return self.volume
+
+        def adjust_volume(self, delta: int) -> int:
+            self.volume_adjustments.append(int(delta))
+            return self.set_volume(self.volume + int(delta))
+
+        def close(self) -> None:
+            self.enabled = False
+
+    path = tmp_path / "live_thoughts.jsonl"
+    for index in range(24):
+        assert thought_log.append_thought(
+            "shop_action", f"历史条目 {index}", ante=1, round_num=1, path=path
+        )
+    tts = FakeTTS()
+    overlay = thought_overlay.ThoughtOverlay(qt_app, path, tts=tts)
+    try:
+        overlay.show()
+        overlay._poll_log()
+        qt_app.processEvents()
+        overlay._show_controls()
+        qt_app.processEvents()
+        assert overlay._control_labels["voice"] == "语音95%"
+
+        _click_control(overlay, qt_app, "volume_up")
+        assert tts.volume == 100
+        assert overlay._control_labels["voice"] == "语音100%"
+        _click_control(overlay, qt_app, "volume_down")
+        assert tts.volume == 90
+        assert overlay._control_labels["voice"] == "语音90%"
+
+        tts.volume = 10
+        overlay._show_controls()
+        qt_app.processEvents()
+        assert overlay._control_labels["voice"] == "语音10%"
+        _click_control(overlay, qt_app, "volume_down")
+        assert tts.volume == 0
+        assert overlay._control_labels["voice"] == "语音0%"
+        _click_control(overlay, qt_app, "volume_down")
+        assert tts.volume == 0
+
+        _click_control(overlay, qt_app, "voice")
+        assert tts.enabled is False
+        assert overlay._control_labels["voice"] == "静音"
+        assert overlay._control_foreground("voice") == thought_overlay.CONTROL_FG
+        _click_control(overlay, qt_app, "volume_up")
+        assert tts.enabled is False, "调大音量只改数值，不得覆盖手动静音状态"
+        assert tts.volume == 10
+        assert overlay._control_labels["voice"] == "静音"
+        _click_control(overlay, qt_app, "voice")
+        assert tts.enabled is True
+        assert overlay._control_labels["voice"] == "语音10%"
+
+        _click_control(overlay, qt_app, "mode")
+        assert overlay.display_mode == "expanded"
+        assert overlay._history_max_scroll > 0
+        before_scroll = float(overlay._history_scroll or 0.0)
+
+        voice_rect = overlay._control_boxes["voice"]
+        voice_point = voice_rect.center()
+        assert (
+            overlay._on_mousewheel(
+                SimpleNamespace(x=voice_point.x(), y=voice_point.y(), delta=120)
+            )
+            == "break"
+        )
+        assert tts.volume == 20
+        assert tts.volume_adjustments[-1] == 10
+        assert overlay._control_labels["voice"] == "语音20%"
+        assert overlay._history_scroll == pytest.approx(before_scroll)
+        assert not overlay._scroll_timer.isActive()
+
+        history_point = overlay._history_viewport.center()
+        assert (
+            overlay._on_mousewheel(
+                SimpleNamespace(x=history_point.x(), y=history_point.y(), delta=120)
+            )
+            == "break"
+        )
+        assert tts.volume == 20, "在历史区域滚动不得误调音量"
+        assert overlay._history_target_scroll == pytest.approx(
+            before_scroll - overlay.SCROLL_STEP_PX
+        )
+        _wait_until_qt(qt_app, lambda: not overlay._scroll_timer.isActive())
+        assert overlay._history_scroll == pytest.approx(
+            before_scroll - overlay.SCROLL_STEP_PX
+        )
+
+        after_animation_scroll = float(overlay._history_scroll or 0.0)
+        overlay._show_controls()
+        qt_app.processEvents()
+        assert overlay._control_labels["voice"] == "语音20%"
+        voice_point = overlay._control_boxes["voice"].center()
+        assert (
+            overlay._on_mousewheel(
+                SimpleNamespace(x=voice_point.x(), y=voice_point.y(), delta=-120)
+            )
+            == "break"
+        )
+        assert tts.volume == 10
+        assert overlay._control_labels["voice"] == "语音10%"
+        assert overlay._history_scroll == pytest.approx(after_animation_scroll)
+        assert not overlay._scroll_timer.isActive()
+    finally:
+        if not overlay._closed:
+            overlay.close()
+
+
+class _TypewriterFakeTTS:
+    """可控语音替身：不联网、不发声，由测试触发 on_playback_start。"""
+
+    def __init__(self, *, enabled: bool = True) -> None:
+        self.enabled = enabled
+        self.volume = 80
+        self.spoken: list[str] = []
+        self.on_playback_start: Any = None
+        self.closed = 0
+
+    def speak(self, text: str) -> None:
+        self.spoken.append(text)
+
+    def toggle(self) -> bool:
+        self.enabled = not self.enabled
+        return self.enabled
+
+    def set_enabled(self, enabled: bool) -> None:
+        self.enabled = bool(enabled)
+
+    def set_volume(self, value: int) -> int:
+        self.volume = max(0, min(100, int(value)))
+        return self.volume
+
+    def adjust_volume(self, delta: int) -> int:
+        return self.set_volume(self.volume + int(delta))
+
+    def close(self) -> None:
+        self.closed += 1
+        self.enabled = False
+
+
+def test_typewriter_env_parsing_defaults_zero_and_invalid(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert thought_overlay.DEFAULT_TYPEWRITER_MS == 65
+    assert thought_overlay.typewriter_ms_from_env({}) == 65
+    assert thought_overlay.typewriter_ms_from_env(
+        {"BALATRO_TYPEWRITER_MS": "0"}
+    ) == 0
+    assert thought_overlay.typewriter_ms_from_env(
+        {"BALATRO_TYPEWRITER_MS": " 20 "}
+    ) == 20
+    assert thought_overlay.typewriter_ms_from_env(
+        {"BALATRO_TYPEWRITER_MS": "150"}
+    ) == 150
+    for bad in ("abc", "-1", "1.5"):
+        assert thought_overlay.typewriter_ms_from_env(
+            {"BALATRO_TYPEWRITER_MS": bad}
+        ) == 65
+    error_output = capsys.readouterr().err
+    assert error_output.count("BALATRO_TYPEWRITER_MS") == 3
+
+
+def test_typewriter_immediate_when_voice_disabled_and_pauses_after_punctuation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    qt_app: Any,
+) -> None:
+    monkeypatch.setenv("BALATRO_TYPEWRITER_MS", "20")
+    path = tmp_path / "live_thoughts.jsonl"
+    assert thought_log.append_thought(
+        "select_blind", "历史旧句", ante=1, round_num=1, path=path
+    )
+    overlay = thought_overlay.ThoughtOverlay(qt_app, path)
+    try:
+        assert overlay.typewriter_ms == 20
+        assert overlay._tts.enabled is False
+        overlay.show()
+        overlay.start()
+        qt_app.processEvents()
+        assert _overlay_thought_texts(overlay) == ["历史旧句"]
+        assert not overlay._typewriter_timer.isActive()
+        assert not overlay._typewriter_fallback_timer.isActive()
+
+        thought = "甲，乙丙"
+        assert thought_log.append_thought(
+            "play_cards", thought, ante=1, round_num=2, path=path
+        )
+        overlay._poll_log()
+        # 静音时收到新句不等待，第一字立即出现。
+        assert _overlay_thought_texts(overlay) == ["甲"]
+        assert overlay._typewriter_active is True
+        assert overlay._typewriter_waiting is False
+        assert overlay._typewriter_timer.isActive()
+        assert overlay._typewriter_timer.interval() == 20
+
+        _wait_until_qt(
+            qt_app,
+            lambda: _overlay_thought_texts(overlay) == [thought[:2]],
+            timeout=1.0,
+        )
+        # 标点之后下一字等待 20 * 2.2 = 44ms（上限 260ms）。
+        assert overlay._typewriter_timer.interval() == 44
+        assert overlay._typewriter_delay_after("，", 150.0) == 260.0
+        assert overlay._typewriter_delay_after("A", 150.0) == 150.0
+
+        _wait_until_qt(
+            qt_app,
+            lambda: _overlay_thought_texts(overlay) == [thought],
+            timeout=1.5,
+        )
+        assert overlay._typewriter_active is False
+        assert not overlay._typewriter_timer.isActive()
+        assert overlay._bubble_text_override is None
+    finally:
+        overlay.close()
+
+
+def test_typewriter_waits_for_voice_playback_then_types_with_adaptive_delay(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    qt_app: Any,
+) -> None:
+    monkeypatch.setenv("BALATRO_TYPEWRITER_MS", "65")
+    path = tmp_path / "live_thoughts.jsonl"
+    assert thought_log.append_thought(
+        "select_blind", "历史旧句", ante=1, round_num=1, path=path
+    )
+    tts = _TypewriterFakeTTS(enabled=True)
+    overlay = thought_overlay.ThoughtOverlay(qt_app, path, tts=tts)
+    try:
+        overlay.show()
+        overlay.start()
+        qt_app.processEvents()
+        # 启动时读到的历史不朗读，也不播放打字动画。
+        assert tts.spoken == []
+        assert _overlay_thought_texts(overlay) == ["历史旧句"]
+        assert not overlay._typewriter_timer.isActive()
+        assert not overlay._typewriter_fallback_timer.isActive()
+
+        thought = "新句播报测试"
+        assert thought_log.append_thought(
+            "play_cards", thought, ante=2, round_num=3, path=path
+        )
+        overlay._poll_log()
+        qt_app.processEvents()
+        assert tts.spoken == [thought]
+        assert _overlay_thought_texts(overlay) == ["……"]
+        assert overlay._typewriter_waiting is True
+        assert overlay._typewriter_active is False
+        assert overlay._typewriter_fallback_timer.isActive()
+        assert overlay.TYPEWRITER_FALLBACK_MS == 6000
+        assert overlay._typewriter_fallback_timer.interval() == 6000
+        fixed_height = overlay._height
+        assert callable(tts.on_playback_start)
+
+        # 从真正的工作线程触发回调；主线程 processEvents 之前 UI 不应被改写。
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(tts.on_playback_start, thought, 4000).result(timeout=2)
+        assert _overlay_thought_texts(overlay) == ["……"]
+        qt_app.processEvents()
+
+        assert overlay._typewriter_waiting is False
+        assert overlay._typewriter_active is True
+        assert not overlay._typewriter_fallback_timer.isActive()
+        assert _overlay_thought_texts(overlay) == [thought[:1]]
+        assert overlay._height == fixed_height
+        # clamp(4000 / 6 * 0.92, 30, 140) = 140
+        assert overlay._typewriter_base_delay == pytest.approx(140.0)
+        assert overlay._typewriter_timer.isActive()
+        assert overlay._typewriter_timer.interval() == 140
+
+        _wait_until_qt(
+            qt_app, lambda: overlay._typewriter_active is False, timeout=2.0
+        )
+        assert _overlay_thought_texts(overlay) == [thought]
+        assert overlay._height == fixed_height
+    finally:
+        if not overlay._closed:
+            overlay.close()
+
+
+def test_typewriter_none_duration_uses_env_and_fast_sentence_clamps_to_30ms(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    qt_app: Any,
+) -> None:
+    monkeypatch.setenv("BALATRO_TYPEWRITER_MS", "65")
+    path = tmp_path / "live_thoughts.jsonl"
+    assert thought_log.append_thought(
+        "select_blind", "历史旧句", ante=1, round_num=1, path=path
+    )
+    tts = _TypewriterFakeTTS(enabled=True)
+    overlay = thought_overlay.ThoughtOverlay(qt_app, path, tts=tts)
+    try:
+        overlay.show()
+        overlay.start()
+        qt_app.processEvents()
+
+        first = "无时长回落"
+        assert thought_log.append_thought(
+            "play_cards", first, ante=1, round_num=2, path=path
+        )
+        overlay._poll_log()
+        qt_app.processEvents()
+        assert overlay._typewriter_waiting is True
+        tts.on_playback_start(first, None)
+        qt_app.processEvents()
+        assert overlay._typewriter_base_delay == pytest.approx(65.0)
+        assert _overlay_thought_texts(overlay) == [first[:1]]
+        _wait_until_qt(
+            qt_app,
+            lambda: _overlay_thought_texts(overlay) == [first],
+            timeout=2.0,
+        )
+
+        second = "十个字符长句测试一下"
+        assert len(second) == 10
+        assert thought_log.append_thought(
+            "shop_action", second, ante=1, round_num=2, path=path
+        )
+        overlay._poll_log()
+        qt_app.processEvents()
+        assert overlay._typewriter_waiting is True
+        tts.on_playback_start(second, 100)
+        qt_app.processEvents()
+        # clamp(100 / 10 * 0.92, 30, 140) = 30
+        assert overlay._typewriter_base_delay == pytest.approx(30.0)
+        assert _overlay_thought_texts(overlay) == [second[:1]]
+        _wait_until_qt(
+            qt_app,
+            lambda: _overlay_thought_texts(overlay) == [second],
+            timeout=2.0,
+        )
+    finally:
+        if not overlay._closed:
+            overlay.close()
+
+
+def test_typewriter_falls_back_after_default_wait_without_voice_playback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    qt_app: Any,
+) -> None:
+    monkeypatch.setenv("BALATRO_TYPEWRITER_MS", "12")
+    path = tmp_path / "live_thoughts.jsonl"
+    assert thought_log.append_thought(
+        "select_blind", "历史旧句", ante=1, round_num=1, path=path
+    )
+    tts = _TypewriterFakeTTS(enabled=True)
+    overlay = thought_overlay.ThoughtOverlay(qt_app, path, tts=tts)
+    # 缩短实例的兜底窗口以免单测空等 6 秒；生产默认值由前一个用例断言为 6000ms。
+    overlay.TYPEWRITER_FALLBACK_MS = 90
+    try:
+        overlay.show()
+        overlay.start()
+        qt_app.processEvents()
+        thought = "语音一直没开播的测试"
+        assert thought_log.append_thought(
+            "play_cards", thought, ante=2, round_num=3, path=path
+        )
+        overlay._poll_log()
+        qt_app.processEvents()
+        assert _overlay_thought_texts(overlay) == ["……"]
+        assert overlay._typewriter_waiting is True
+        assert overlay._typewriter_fallback_timer.isActive()
+        started = time.monotonic()
+
+        _wait_until_qt(
+            qt_app,
+            lambda: overlay._typewriter_active
+            and _overlay_thought_texts(overlay) == [thought[:1]],
+            timeout=1.2,
+        )
+        elapsed = time.monotonic() - started
+        assert elapsed >= 0.075, f"兜底过早触发（{elapsed:.3f}s）"
+        assert overlay._typewriter_base_delay == pytest.approx(12.0)
+        assert not overlay._typewriter_fallback_timer.isActive()
+        _wait_until_qt(
+            qt_app,
+            lambda: _overlay_thought_texts(overlay) == [thought],
+            timeout=2.0,
+        )
+        assert tts.spoken == [thought]
+        assert overlay._typewriter_active is False
+    finally:
+        if not overlay._closed:
+            overlay.close()
+
+
+def test_typewriter_new_thought_interrupts_and_zero_disables_animation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    qt_app: Any,
+) -> None:
+    monkeypatch.setenv("BALATRO_TYPEWRITER_MS", "20")
+    path = tmp_path / "live_thoughts.jsonl"
+    assert thought_log.append_thought(
+        "select_blind", "历史旧句", ante=1, round_num=1, path=path
+    )
+    overlay = thought_overlay.ThoughtOverlay(qt_app, path)
+    try:
+        overlay.show()
+        overlay.start()
+        qt_app.processEvents()
+        first = "第一句还没有打完"
+        assert thought_log.append_thought(
+            "play_cards", first, ante=1, round_num=2, path=path
+        )
+        overlay._poll_log()
+        assert _overlay_thought_texts(overlay) == [first[:1]]
+        assert overlay._typewriter_active is True
+
+        second = "第二句"
+        assert thought_log.append_thought(
+            "discard_cards", second, ante=1, round_num=2, path=path
+        )
+        overlay._poll_log()
+        assert _overlay_thought_texts(overlay) == [second[:1]]
+        assert overlay._typewriter_full_text == second
+        assert overlay._typewriter_active is True
+        assert overlay._typewriter_timer.isActive()
+        _wait_until_qt(
+            qt_app,
+            lambda: _overlay_thought_texts(overlay) == [second]
+            and not overlay._typewriter_active,
+            timeout=1.5,
+        )
+    finally:
+        if not overlay._closed:
+            overlay.close()
+
+    # 语音名义上开启，但打字机被 0 关闭时也必须瞬间显示全文、不启动任何等待。
+    monkeypatch.setenv("BALATRO_TYPEWRITER_MS", "0")
+    path_zero = tmp_path / "zero_thoughts.jsonl"
+    assert thought_log.append_thought(
+        "select_blind", "历史旧句", ante=1, round_num=1, path=path_zero
+    )
+    tts = _TypewriterFakeTTS(enabled=True)
+    overlay_zero = thought_overlay.ThoughtOverlay(qt_app, path_zero, tts=tts)
+    try:
+        assert overlay_zero.typewriter_ms == 0
+        overlay_zero.show()
+        overlay_zero.start()
+        qt_app.processEvents()
+        thought = "语音开启但打字机关闭"
+        assert thought_log.append_thought(
+            "shop_action", thought, ante=1, round_num=2, path=path_zero
+        )
+        overlay_zero._poll_log()
+        qt_app.processEvents()
+        assert _overlay_thought_texts(overlay_zero) == [thought]
+        assert overlay_zero._typewriter_active is False
+        assert overlay_zero._typewriter_waiting is False
+        assert not overlay_zero._typewriter_timer.isActive()
+        assert not overlay_zero._typewriter_fallback_timer.isActive()
+        assert tts.spoken == [thought]
+    finally:
+        if not overlay_zero._closed:
+            overlay_zero.close()
+
+
+def test_typewriter_expand_collapse_clear_and_close_cancel_animation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    qt_app: Any,
+) -> None:
+    monkeypatch.setenv("BALATRO_TYPEWRITER_MS", "20")
+    path = tmp_path / "live_thoughts.jsonl"
+    assert thought_log.append_thought(
+        "select_blind", "历史一句", ante=1, round_num=1, path=path
+    )
+    overlay = thought_overlay.ThoughtOverlay(qt_app, path)
+    try:
+        overlay.show()
+        overlay.start()
+        qt_app.processEvents()
+
+        first = "这是一句会触发逐字显示的较长文字"
+        assert thought_log.append_thought(
+            "play_cards", first, ante=1, round_num=2, path=path
+        )
+        overlay._poll_log()
+        assert overlay._typewriter_active is True
+        assert overlay._typewriter_timer.isActive()
+
+        overlay.toggle_mode()
+        assert overlay.display_mode == "expanded"
+        assert overlay._typewriter_active is False
+        assert overlay._typewriter_waiting is False
+        assert not overlay._typewriter_timer.isActive()
+        assert not overlay._typewriter_fallback_timer.isActive()
+        assert first in _overlay_thought_texts(overlay)
+
+        # 展开状态下收到新句：直接显示完整历史，不启动逐字或等待。
+        while_expanded = "展开时到达的新句"
+        assert thought_log.append_thought(
+            "shop_action", while_expanded, ante=1, round_num=2, path=path
+        )
+        overlay._poll_log()
+        qt_app.processEvents()
+        assert overlay.display_mode == "expanded"
+        assert while_expanded in _overlay_thought_texts(overlay)
+        assert overlay._typewriter_waiting is False
+        assert not overlay._typewriter_timer.isActive()
+        assert not overlay._typewriter_fallback_timer.isActive()
+
+        overlay.toggle_mode()
+        assert overlay.display_mode == "collapsed"
+        assert _overlay_thought_texts(overlay) == [while_expanded]
+        assert not overlay._typewriter_timer.isActive()
+        assert overlay._typewriter_active is False
+
+        second = "第二段逐字"
+        assert thought_log.append_thought(
+            "discard_cards", second, ante=1, round_num=2, path=path
+        )
+        overlay._poll_log()
+        assert overlay._typewriter_active is True
+        assert overlay._typewriter_timer.isActive()
+        overlay.clear_view()
+        assert len(overlay._records) == 0
+        assert overlay._layout_mode == "placeholder"
+        assert "等待第一句思路" in overlay.visible_text()
+        assert overlay._typewriter_active is False
+        assert overlay._typewriter_waiting is False
+        assert not overlay._typewriter_timer.isActive()
+        assert not overlay._typewriter_fallback_timer.isActive()
+        assert overlay._bubble_text_override is None
+
+        third = "第三段会关闭窗口"
+        assert thought_log.append_thought(
+            "play_cards", third, ante=1, round_num=2, path=path
+        )
+        overlay._poll_log()
+        assert overlay._typewriter_active is True
+        overlay.close()
+        assert overlay._closed is True
+        assert overlay._typewriter_active is False
+        assert not overlay._typewriter_timer.isActive()
+        assert not overlay._typewriter_fallback_timer.isActive()
     finally:
         if not overlay._closed:
             overlay.close()

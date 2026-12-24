@@ -5,7 +5,7 @@
 - MCP Server 本身使用 **stdio**，不监听网络端口。
 - 真实模式默认连接 BalatroBot Mod 的 **`http://127.0.0.1:12346/`**；这个 HTTP 端点由 BalatroBot 提供，不由本项目的 MCP Server 提供。
 - 所有 MCP 列表索引都是 **0-based**；BalatroBot RPC 同样使用 0-based。
-- 7 个动作工具支持 `thought`（1–2 句中文决策理由）：日志写入项目根目录的 `live_thoughts.jsonl`，并可由 `thought_overlay.py` 实时显示。
+- 7 个动作工具支持 `thought`（1–2 句中文决策理由）：日志写入项目根目录的 `live_thoughts.jsonl`，并可由 `thought_overlay.py` 实时显示与中文语音播报（默认 `edge-tts`；配置 `FISH_API_KEY` 后优先使用 Fish Audio 免费 `s3-pro-free`「蓝色大肥鱼」声线）；收起态支持与语音开播同步的逐字输出（`BALATRO_TYPEWRITER_MS`，默认 `65`）。
 
 ## 1. 项目简介与架构
 
@@ -30,8 +30,9 @@ balatro_mcp.py ── RPCBackend.call(method, params) ──┬─ MOCK_MODE 开
 | `joker_data.py` | 从本机 `Balatro.exe` 内嵌 `game.lua` 的 `P_CENTERS` 只读解析得到的 150 张小丑静态稀有度字典 `JOKER_RARITIES`（Common / Uncommon / Rare / Legendary），以及 `XMULT_JOKERS`、`PLUS_MULT_JOKERS`、`POSITION_SENSITIVE_JOKERS` 轻量分类集合。 |
 | `run_notes.py` | 跨局笔记持久化：默认写项目根目录的 `memory.json`；追加带 UTC 时间戳的记录，单条笔记最长 4000 字符，使用进程内锁与同目录临时文件原子替换；读到损坏文件只报错、不会覆盖。 |
 | `thought_log.py` | 实时思考日志与悬浮窗自动拉起：`append_thought()` 以线程锁追加 `live_thoughts.jsonl`，写失败只写 stderr；`ensure_overlay_running()` 用命名互斥量判重，优先同目录 `pythonw.exe` 以无窗口后台方式拉起悬浮窗，每个 MCP 进程最多尝试一次。 |
-| `thought_overlay.py` | 标准库 `tkinter` 只读解说悬浮窗：默认置顶、半透明、右上显示，250ms 增量轮询思考日志；控制条可切换置顶、透明度、字号、清空屏幕和关闭，控制条可拖动、右下角可缩放；同名互斥量保证单实例。 |
-| `tests/` | `pytest` 自动化测试（模型、笔记、RPC 客户端、MCP 工具、stdio 冒烟、实时思考日志与悬浮窗）。 |
+| `thought_overlay.py` | 基于 **PySide6 (Qt6)** 的只读透明漫画思考气泡：每像素 Alpha、抗锯齿 QPainter 绘制、微软雅黑与平滑缩放挂件，默认置顶、屏幕右下方（底边距底部 72px），250ms 增量轮询思考日志。默认收起只显示最新一句；悬停控制条或双击气泡可「展开 / 收起」最近 50 条可平滑滚轮滚动的历史，展开时底边锚定、按所在屏幕可用区域向上扩展。可拖到虚拟桌面任意屏幕（负坐标/右侧副屏均可）、右下角可缩放宽度，支持可选 `mascot.png` 挂件；同名互斥量保证单实例。 |
+| `thought_tts.py` | 免费轻量中文语音播报：无 Key 时用 `edge-tts`；有 `FISH_API_KEY` 时优先用 Fish Audio 免费模型 `s3-pro-free`，失败/超时/429 时本次自动回退 `edge-tts`。单专属守护线程合成，Windows 用标准库 `ctypes` 调 WinMM MCI 播放临时 MP3，不依赖 ffmpeg/pygame；最新一条覆盖旧待播，静音/关闭立即打断。 |
+| `tests/` | `pytest` 自动化测试（模型、笔记、RPC 客户端、MCP 工具、stdio 冒烟、实时思考日志、悬浮窗与 TTS 语音）。 |
 | `pyproject.toml` | 项目元数据、依赖和 pytest 配置。 |
 
 服务的工具名固定为：`get_state`、`select_blind`、`play_cards`、`discard_cards`、`reorder_jokers`、`reorder_hand`、`shop_action`、`save_run_note`、`read_run_notes`、`start_run`。
@@ -47,7 +48,7 @@ py -3.10 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e ".[dev]"
 ```
 
-运行依赖：`fastmcp==4.1.8`、`httpx==0.29.0`、`pydantic==2.14.4`；测试依赖：`pytest==9.2.0`。如果已有 `.venv`，只需执行第二行安装/更新本项目及依赖。
+运行依赖：`edge-tts==7.4.2`、`fastmcp==4.1.8`、`httpx==0.29.0`、`pydantic==2.14.4`、`PySide6==6.12.1`；测试依赖：`pytest==9.2.0`。如果已有 `.venv`，只需执行第二行安装/更新本项目及依赖。语音播报不需要安装 `ffmpeg`、`pygame` 等重型音频库。
 
 ### 2.2 真实游戏：Lovely / Steamodded / BalatroBot 检查项
 
@@ -89,7 +90,7 @@ curl -s -X POST http://127.0.0.1:12346/ -H "Content-Type: application/json" \
 
 ## 3. 环境变量速查表
 
-本项目读取下表中的 **7 个可配置环境变量**；不会自动加载 `.env` 文件。请在 Shell 或 MCP 客户端的 `env` 中显式设置。
+本项目读取下表中的 **19 个可配置环境变量**；不会自动加载 `.env` 文件。请在 Shell 或 MCP 客户端的 `env` 中显式设置。
 
 | 环境变量 | 默认值 | 用途与取值 |
 | --- | --- | --- |
@@ -100,8 +101,20 @@ curl -s -X POST http://127.0.0.1:12346/ -H "Content-Type: application/json" \
 | `BALATRO_MEMORY_PATH` | `<项目根目录>\memory.json` | 笔记文件路径。相对路径相对项目根目录（不是当前工作目录）；支持 `~`；空字符串回退默认路径。 |
 | `BALATRO_THOUGHT_LOG_PATH` | `<项目根目录>\live_thoughts.jsonl` | 实时思考 JSONL 路径。相对路径相对项目根目录；空字符串或未设置回退默认路径。MCP Server 与手动启动的悬浮窗必须指向同一文件。 |
 | `BALATRO_AUTO_OVERLAY` | 开启（Mock 模式除外） | 自动拉起悬浮窗开关。值为 `0`、`false` 或 `off`（忽略首尾空白与大小写）时关闭；`MOCK_MODE` 开启时默认不拉起，只有显式值为 `1` 才会覆盖。`pytest` 进程因 `PYTEST_CURRENT_TEST` 存在而自动跳过。 |
+| `BALATRO_TTS_ENABLED` | 开启（`1`） | 悬浮窗语音播报开关。去除首尾空白并转小写后为 `0`、`false` 或 `off` 时静音；未设置或为空字符串时开启。 |
+| `BALATRO_TTS_VOLUME` | `80` | 语音播报音量，整数 `0–100`。超出范围自动钳制到 `0..100`；非整数记 stderr 并回退默认值 `80`，空值或未设置直接使用默认值 `80`。悬浮窗运行中可用控制条 `音-` / `音+` 或语音区域滚轮实时调节（`±10`）；调节只改音量数值，不解除手动静音。 |
+| `BALATRO_TYPEWRITER_MS` | `65` | 收起态逐字输出基础间隔（毫秒）。`0` 关闭打字机、直接显示全文；非整数字符串或负数记 stderr 并回退默认值 `65`；空值或未设置使用默认值。语音开启时实际间隔会按本句音频时长自适应（见第 4.2 节），否则使用本值。 |
+| `FISH_API_KEY` | 空（未配置） | Fish Audio API Key。非空时优先走 Fish Audio 免费模型；超时、限流（429）或报错时本次自动静默回退 `edge-tts`。不配置则直接使用 `edge-tts`。 |
+| `FISH_AUDIO_MODEL` | `s3-pro-free` | Fish Audio 模型，默认严格为免费模型 `s3-pro-free`，不会自动回落到付费模型。 |
+| `FISH_AUDIO_VOICE_ID` | `fe50cdf3040449298470d58ff0991e1d` | Fish Audio 参考声线 ID（「蓝色大肥鱼」）；备用声线：`4414d91f86844e57ba5e511ccb78fa6d`。 |
+| `FISH_AUDIO_SPEED` | `1.15` | Fish Audio 语速（正数，放在请求体 `prosody.speed`）。非数字或 `<= 0` 时记 stderr 并回退默认值。 |
+| `FISH_AUDIO_TIMEOUT` | `6.0` | Fish Audio 请求超时（秒，正数）。非数字或 `<= 0` 时回退默认值；超时会触发本次 `edge-tts` 回退。 |
+| `BALATRO_EDGE_VOICE` | `zh-CN-XiaoyiNeural` | `edge-tts` 音色，默认偏活泼少女解说感。 |
+| `BALATRO_EDGE_RATE` | `+15%` | `edge-tts` 语速。 |
+| `BALATRO_EDGE_PITCH` | `+10Hz` | `edge-tts` 音调。 |
+| `BALATRO_EDGE_BYPASS_PROXY` | `1`（开启） | 是否仅在 `edge-tts` 合成期间临时绕过系统代理、直连 `speech.platform.bing.com`。去空白转小写后为 `0`、`false` 或 `off` 时关闭；未设置或为空字符串时开启。不会关闭全局代理或修改注册表，合成结束（含异常）后恢复原 `NO_PROXY` / `no_proxy`。 |
 
-补充：写操作的重试数固定默认为 `1`，且只对“连接尚未建立”的错误重试，不会在写请求可能已送达后盲目重放；`retry_backoff=0.25` 秒是 `BalatroRPC` 的构造参数，不是环境变量。`BALATROBOT_RETRIES` 不控制写重试次数。`PYTEST_CURRENT_TEST` 是 `pytest` 自动写入的环境标志，本项目只读取它以跳过自动拉起悬浮窗，不是可配置项。
+补充：`BALATRO_TTS_VOLUME`、`FISH_API_KEY`、`FISH_AUDIO_*` 与 `BALATRO_EDGE_*` 仅由 `thought_tts.py` 读取，`BALATRO_TYPEWRITER_MS` 仅由 `thought_overlay.py` 读取；文本值为空字符串时回退默认值。写操作的重试数固定默认为 `1`，且只对“连接尚未建立”的错误重试，不会在写请求可能已送达后盲目重放；`retry_backoff=0.25` 秒是 `BalatroRPC` 的构造参数，不是环境变量。`BALATROBOT_RETRIES` 不控制写重试次数。`PYTEST_CURRENT_TEST` 是 `pytest` 自动写入的环境标志，本项目只读取它以跳过自动拉起悬浮窗，不是可配置项。
 
 ## 4. 启动、模式切换与测试
 
@@ -154,7 +167,7 @@ $env:BALATROBOT_URL = "http://127.0.0.1:12346"  # 可选，默认即此值
 .\.venv\Scripts\python.exe -m pytest -v
 ```
 
-当前基线为 **200 个测试全部通过**：`tests/test_models.py`（16）、`tests/test_jokers.py`（33）、`tests/test_run_notes.py`（12）、`tests/test_rpc_client.py`（21）、`tests/test_thought_log.py`（17）、`tests/test_mcp_tools.py`（101）。测试用 `tmp_path` 隔离 `BALATRO_MEMORY_PATH` 与 `BALATRO_THOUGHT_LOG_PATH`；`test_mcp_tools.py` 还通过 `BALATRO_AUTO_OVERLAY=0` 防止测试触发真实悬浮窗。若根目录已有真实对局的 `memory.json`，测试会断言其前后字节不变，不会新建、修改或删除该文件；stdio 子进程测试也断言根目录 `live_thoughts.jsonl` 前后字节不变。
+当前基线为 **234 个测试全部通过**：`tests/test_models.py`（16）、`tests/test_jokers.py`（33）、`tests/test_run_notes.py`（12）、`tests/test_rpc_client.py`（21）、`tests/test_thought_log.py`（30）、`tests/test_thought_tts.py`（21）、`tests/test_mcp_tools.py`（101）。测试用 `tmp_path` 隔离 `BALATRO_MEMORY_PATH` 与 `BALATRO_THOUGHT_LOG_PATH`；`test_mcp_tools.py` 还通过 `BALATRO_AUTO_OVERLAY=0` 防止测试触发真实悬浮窗；`test_thought_log.py` 与 `test_thought_tts.py` 通过 `BALATRO_TTS_ENABLED=0` 禁用真实语音，并以替身 mock 掉 `edge_tts`、`httpx` 和 `winmm`，不会联网或真实发声。逐字输出使用 fake TTS 回调与 Qt 离屏事件循环验证，不真实发声。悬浮窗测试在 `tests/conftest.py` 中设置 `QT_QPA_PLATFORM=offscreen` 并共享一个 `QApplication`，所有 Qt 用例在离屏后端运行、不访问真实显示桌面。若根目录已有真实对局的 `memory.json`，测试会断言其前后字节不变，不会新建、修改或删除该文件；stdio 子进程测试也断言根目录 `live_thoughts.jsonl` 前后字节不变。
 
 **Windows / 沙箱注意：** `tests/test_mcp_tools.py` 中的 stdio 冒烟测试会用 `PythonStdioTransport` 实际拉起一个 Python 子进程并建立 stdio 管道。在 DSH 等受限沙箱中运行时，需要允许创建子进程/管道的权限（本仓库验收时以 `danger-full-access` 运行全量测试）；否则该用例可能因 `WinError 5`（拒绝访问）失败。普通 Windows 终端不受此限制。
 
@@ -174,7 +187,14 @@ $env:BALATROBOT_URL = "http://127.0.0.1:12346"  # 可选，默认即此值
 
 悬浮窗只读取思考日志，不修改日志或游戏状态；文件尚不存在时显示等待提示，之后每 250ms 增量读取。`--log` 未指定时按 `BALATRO_THOUGHT_LOG_PATH`、默认 `live_thoughts.jsonl` 的顺序解析（与 MCP Server 一致）。请在启动悬浮窗的同一 Shell 中设置相同的 `BALATRO_THOUGHT_LOG_PATH`，否则两者可能读/写不同文件。
 
-- **界面与操作**：默认 420×280、位于屏幕右上方偏下、深色半透明（0.84）、置顶、微软雅黑。顶部控制条可拖动，右下角拖动可缩放；按钮依次为 `置顶`（切换置顶）、`透明`（0.92 / 0.82 / 0.68 循环）、`A-` / `A+`（字号 8–20）、`清空`（只清屏幕，不删日志文件）、`×`（关闭悬浮窗，不停止 MCP）。日志按动作着色：出牌绿、弃牌橙、商店金、重排紫、选盲/开局浅蓝；每条显示为 `[HH:MM:SS A<底注>·R<回合> 动作] 思考内容`，新消息自动滚到底部。
+- **透明漫画气泡外观（PySide6 / Qt6）**：窗口使用 `Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool` 与 `Qt.WA_TranslucentBackground` 实现每像素 Alpha，QPainter 开启抗锯齿/平滑缩放绘制：默认宽 420px，四周约 14px 透明外边距，主气泡为纯白 `#FFFFFF`、约 28px 大圆角、深蓝 `#24346B` 3px 描边，带淡蓝灰柔和投影；右下角两颗一大一小独立椭圆思考泡泡同样是白底、深蓝描边与柔和投影，不被主气泡裁切。字体为 Microsoft YaHei UI 11pt（`A-` / `A+` 可在 9–18pt 间调整，正文约 1.45 倍行高）。默认置顶且**不启用全局半透明**（不透明度 1.0；点 `透明` 依次循环 0.92 / 0.80 / 1.0）。可在项目根放置 `mascot.png`，或手动启动时加 `--mascot 路径`，会在尾巴旁按比例平滑缩放显示（最大 72px；不存在则静默忽略）。
+- **默认收起态**：只渲染最新 1 条思路，高度随这一句的行数在约 120–220px 内自适应；顶部彩色圆角胶囊按动作着色（出牌绿、弃牌橙、商店金、重排紫、选盲/开局浅蓝，白字），旁边 `A4·R9 · 19:21:04` 为底注/回合与本地时间，随后是思考正文。内存中始终只保留最近 50 条记录；收到新消息时直接替换为最新一句，不堆积历史文本。
+- **向上展开 / 收起与多屏**：悬停显示顶部控制条，按钮中的 `展开` / `收起` 切换两种模式；**双击气泡内容区**也可快速切换（控制条与缩放手柄区域会拦下双击，不会重复触发）。展开时底边 `y + height` 保持不变，窗口向上扩展到约 340px 高；扩展高度通过 `QGuiApplication.screenAt(底边中心/窗口中心)` 找到窗口当前所在屏幕的 `availableGeometry()`，顶边不超过当前屏幕可用区域顶部（靠近任务栏/屏幕顶端时自动减小高度），负坐标和右侧/左侧扩展副屏都按虚拟桌面全局坐标处理，不会钳回主屏。展开态显示最近 50 条按时间排序的记录（彩色动作标签，平滑滚轮滚动、无系统滚动条），进入或收到新消息时自动滚到最新一条；点 `收起` 后底边仍保持不动，窗口向下收紧回最新单句。
+- **控制条与其他操作**：控制条按钮依次为 `置顶`（切换置顶）、`透明`（循环透明度）、`展开` / `收起`、`语音`（一键开启 / 静音）、`音-` / `音+`（音量每次 `-10%` / `+10%`）、`A-` / `A+`、`清空`、`×`（关闭悬浮窗，不停止 MCP）；平时完全隐藏，鼠标移入气泡时右上角浮现半透明圆角浅蓝工具条，移出约 350ms 后隐藏。语音按钮开启时显示当前音量（如 `语音80%`），静音时固定显示 `静音`；鼠标悬停在语音按钮或 `音-` / `音+` 区域时，滚轮向上 / 向下可直接 `+10` / `-10` 调音量，且不会误触发历史列表滚动。调节音量（包括在静音状态下调大）只改变数值，**不覆盖手动设置的静音状态**。按住气泡内容任意处可拖动窗口到虚拟桌面任意位置（负坐标/右侧副屏均可；仅保证至少 64×48px 留在虚拟桌面内防止彻底丢失）；右下角隐藏手柄可拖动缩放宽度并自动重排正文和尾巴。收起态点 `清空` 会清空当前显示与内存里的最近 50 条历史缓存，回到等待第一句思路的提示；**不会删除 `live_thoughts.jsonl` 文件**，之后的新记录仍会继续显示（旧行不会重放）。
+- **中文语音播报（默认 `edge-tts`）**：`thought_overlay.py` 启动时创建 `thought_tts.ThoughtTTS`，只对启动之后新追加的 `thought` 自动播报；启动前已有的 `live_thoughts.jsonl` 只渲染文字，绝不回放历史。只朗读 `thought` 正文（剔除时间戳/Ante/Round 前缀和换行）。开箱默认使用 `edge-tts`：音色 `zh-CN-XiaoyiNeural`、语速 `+15%`、音调 `+10Hz`，无需任何 API Key。默认开启 `BALATRO_EDGE_BYPASS_PROXY=1`：`synthesize_edge()` 只在本次合成期间把 `speech.platform.bing.com` 临时加入 `NO_PROXY`，合成结束（包括异常）后恢复原有 `NO_PROXY` / `no_proxy`，不会关闭全局代理或修改注册表；设为 `0` / `false` / `off` 则恢复走系统代理。本机实测系统代理下首包约需 6–9 秒，旁路后 38 字句子约 1.0–1.6 秒（实际延迟视网络而定）。所有合成与播放都在名为 `balatro-thought-tts` 的专属守护线程中完成；Windows 通过标准库 `ctypes` 调用 WinMM MCI 播放临时 MP3，并在播完或打断后清理临时文件，不安装 `ffmpeg` / `pygame`。音量默认为 `80`（环境变量 `BALATRO_TTS_VOLUME`，范围 `0–100`），按 `×10` 映射到 MCI 的 `0–1000`：`open` 成功后、`play` 前先发送一次 `setaudio balatro_tts volume to <音量×10>`，播放中每 20ms 轮询时若发现音量改变，会在同一语音线程内立即补发 `setaudio` 指令，实现播报途中实时调整；`setaudio` 失败只记 stderr，不会阻断播放。
+- **逐字打字机与语音同步**：环境变量 `BALATRO_TYPEWRITER_MS`（默认 `65` 毫秒，`0` 关闭）控制收起态正文逐字显示。语音开启时，新句到达先按完整句计算并锁定气泡最终高度，正文先显示 `……` 并启动 6.0 秒兜底定时器（`TYPEWRITER_FALLBACK_MS = 6000`）；收到 `ThoughtTTS.on_playback_start(text, duration_ms)`（经 Qt 信号排队到主线程、并用清洗后的文本匹配当前最新句）且拿到有效时长时立即开始，逐字基础间隔自动取 `clamp(duration_ms / max(1, len(text)) * 0.92, 30, 140)` 毫秒；时长查询失败或为 `None` 时使用 `BALATRO_TYPEWRITER_MS`；若 6.0 秒仍未开播则按 `BALATRO_TYPEWRITER_MS` 开始逐字输出，不阻塞文字显示。静音（`BALATRO_TTS_ENABLED=0` / 无语音）时收到新句立刻按 `BALATRO_TYPEWRITER_MS` 逐字显示，`BALATRO_TYPEWRITER_MS=0` 时直接显示全文。显示过中文/英文停顿标点 `，。！？；、…,.!?;` 后，下一字延迟为 `min(基础间隔 × 2.2, 260ms)`。启动时已存在的历史不播放打字动画；展开历史、切回收起态均直接显示全文且不重放旧动画；新句打断旧打字，清空、展开/收起、关闭窗口会取消当前打字与兜底定时器。`ThoughtTTS` 在 MCI `open` 成功后、`play` 前发送 `set balatro_tts time format milliseconds` 再查询 `status balatro_tts length` 得到毫秒时长，在 `play` 成功启动瞬间回调 `on_playback_start(text, duration_ms)`（时长未知为 `None`；查询失败或回调异常只记 stderr，均不阻断播放）；回调可通过 `ThoughtTTS(..., on_playback_start=...)` 指定，也可实例化后设置。
+- **Fish Audio 免费「蓝色大肥鱼」声线（可选）**：免费申请并在启动悬浮窗的 Shell 中设置 `FISH_API_KEY` 即优先使用 Fish Audio 的 `$0` 免费模型 `s3-pro-free`：`POST https://api.fish.audio/v1/tts`，`Authorization: Bearer <FISH_API_KEY>`、`Content-Type: application/json`、请求头 `model: s3-pro-free`；请求体 `{"text": ..., "reference_id": "fe50cdf3040449298470d58ff0991e1d", "format": "mp3", "latency": "low", "prosody": {"speed": 1.15}}`。默认声线 ID 是「蓝色大肥鱼」；可用 `FISH_AUDIO_VOICE_ID=4414d91f86844e57ba5e511ccb78fa6d` 切换备用声线，用 `FISH_AUDIO_SPEED` / `FISH_AUDIO_TIMEOUT` 调整语速（默认 1.15）和请求超时（默认 6.0 秒）。即使配置了 Key，模型默认也严格是 `s3-pro-free`，不会自动切换到付费模型；若 Fish 请求超时、返回 429 或报错，本次只在 stderr 记录并自动静默回退到 `edge-tts`。`FISH_API_KEY` 未设置或为空时直接走 `edge-tts`。完整变量表见第 3 节。
+- **防积压 / 静音 / 关闭**：语音队列只保留最新 1 条待播文本，连续思考时旧待播会被直接丢弃；新音频合成/就绪时会打断上一句并立刻播最新句。`thought` 正文为空或 `BALATRO_TTS_ENABLED` 为 `0` / `false` / `off` 时不发请求。控制条 `语音` 按钮高亮表示开启、暗色表示静音；点击静音或在 `×` 关闭悬浮窗时，会立即作废当前请求、停止 MCI 播放并优雅回收后台线程（最多等待约 1.5 秒）。任何网络或播放异常只写 stderr，不影响气泡文字显示，也不会改变游戏状态或返回给 MCP 的内容。
 
 ## 5. 10 个 MCP 工具速查
 
@@ -182,7 +202,7 @@ $env:BALATROBOT_URL = "http://127.0.0.1:12346"  # 可选，默认即此值
 
 - `indices`、`order`、`target_index`、`card_indices` 中的元素都是整数（不能是字符串或浮点数），全部 **0-based**，直接对应当前返回列表中的位置；不需要加 1。
 - 除 `start_run` 的参数会在读取状态前先校验外，每次写操作先读取最新 `gamestate` 并在本地校验；成功时返回新 `state`。购买、出售或使用后列表会变化，下一次操作应以最新 `get_state`/上次返回的 `state` 为准。
-- **`thought` 思考参数（7 个动作工具）**：`select_blind`、`play_cards`、`discard_cards`、`reorder_jokers`、`reorder_hand`、`shop_action`、`start_run` 的签名末尾都有 `thought: str = ""`，schema 描述为“请每次必传：1-2句简短中文，说明本步决策理由，实时显示在解说悬浮窗”。成就 Agent 每次调用这 7 个工具都必须传；为向后兼容，schema 层默认空字符串，空值或纯空白不写日志。写入发生在本地参数/阶段校验通过之后、发送写 RPC 之前；被拦截的调用不会留下日志。记录字段为 `ts`（本地 `HH:MM:SS`）、`ante`、`round`、`action`、`thought`；`shop_action` 的 `action` 细分为 `shop:buy` / `shop:sell` / `shop:use` / `shop:reroll` / `shop:next_round`。`thought` 不会发给 BalatroBot，也不影响返回信封；日志写入失败只向 stderr 打印提示，动作仍继续。`get_state`、`save_run_note`、`read_run_notes` 没有 `thought` 参数。
+- **`thought` 思考参数（7 个动作工具）**：`select_blind`、`play_cards`、`discard_cards`、`reorder_jokers`、`reorder_hand`、`shop_action`、`start_run` 的签名末尾都有 `thought: str = ""`，schema 描述为“请每次必传：1-2句自然口语中文（20-45字），像玩家边打牌边跟朋友吐槽/解说；严禁出现 D_Q/S_T/C_A/j_xxx 等牌面代码、英文小丑名、加号连写公式或精确零头算账，直接说‘几张杂牌/红桃同花/凑齐了大概四千分’。”。成就 Agent 每次调用这 7 个工具都必须传，且要说人话、适合直接朗读（详见 `ACHIEVEMENT_PROMPT.md` 第零条第 7 点）；为向后兼容，schema 层默认空字符串，空值或纯空白不写日志。写入发生在本地参数/阶段校验通过之后、发送写 RPC 之前；被拦截的调用不会留下日志。记录字段为 `ts`（本地 `HH:MM:SS`）、`ante`、`round`、`action`、`thought`；`shop_action` 的 `action` 细分为 `shop:buy` / `shop:sell` / `shop:use` / `shop:reroll` / `shop:next_round`。`thought` 不会发给 BalatroBot，也不影响返回信封；日志写入失败只向 stderr 打印提示，动作仍继续。`get_state`、`save_run_note`、`read_run_notes` 没有 `thought` 参数。
 - 业务层统一返回：
 
 ```json
@@ -315,6 +335,7 @@ $env:BALATROBOT_URL = "http://127.0.0.1:12346"  # 可选，默认即此值
 
 - 自动化测试以 `MockRPC` 和 `httpx.MockTransport` 为主；本项目已在本机用 Balatro + Lovely v0.9.0 + Steamodded 26.1002.0 + BalatroBot v1.5.2 完成一次真实 API 首轮联调（读取状态、选盲注、出牌、商店操作、笔记读写与推进到下一盲注）。修复 `start.lua` 的 `viewed_back` 兼容问题并重启游戏后，又实机验证了 `MENU → start_run` 与 `GAME_OVER → menu → start_run`（`BLUE` / `RED` / `seed="GAMEOVER-FIX"`）均成功。真实环境仍请按第 2、7 节检查。
 - **本机 `cash_out.lua` 本地补丁（BalatroBot Issue #231，`ROUND_EVAL` 结算抢跑）：** 已修改已安装的 `%AppData%\Balatro\Mods\balatrobot\src\lua\endpoints\cash_out.lua`。门控在 `G.STATE ~= G.STATES.ROUND_EVAL` 时返回 `true` 退出事件；处于 `ROUND_EVAL` 时等待 `G.round_eval`、`G.GAME.current_round` 均存在且 `G.GAME.current_round.dollars ~= nil` 后，才调用 `G.FUNCS.cash_out({ config = {} })`，并保留 `cash_out_started` 防重入。没有采用 `get_UIE_by_ID("cash_out_button")`：提现按钮通过 `major = G.round_eval` 对齐，不是 `G.round_eval` 的子节点，该查找会一直返回 `nil`；改用 `dollars ~= nil` 就绪标记后，实机连发 `play` → `cash_out` 等待约 2.6 秒返回，奖励/出牌费/利息全额到账（`$10` → `$17`）。已安装文件 SHA-256：`782265384129259A50FA3A78AD0B6D92E935423D1C30ACC054005694609D0FD7`；原件备份：`C:\Users\Administrator\AppData\Roaming\Balatro\balatrobot-local-patches\cash_out.lua.before-round-eval-gate`（SHA-256 `63951E6CA25425EE3C88BE254604E32A01831D14FF522DD6C4DCAEEEB02A0CAE`）；另留 `C:\Users\Administrator\AppData\Roaming\Balatro\balatrobot-local-patches\cash_out.lua.round-eval-gate-attempt1`（SHA-256 `F28C6C5B14131C2C614C741B493A50439331BD5693B7123318402AF436FA8580`）供审计。将来升级 BalatroBot Mod 会覆盖 `start.lua` 与 `cash_out.lua`，升级后需重新应用这两项本地补丁。
-- **实时思考日志与悬浮窗是旁路辅助，不是对局状态：** `live_thoughts.jsonl` 由 `thought_log.append_thought()` 追加；目录不存在会尝试创建，写入失败只写 stderr、不会阻断游戏动作。`BALATRO_THOUGHT_LOG_PATH` 为相对路径时始终相对项目根目录。自动拉起只发生在 `balatro_mcp._fetch_state()` 成功解析 `gamestate` 之后（即首次实际调用 `get_state` 或任一会读取状态的游戏工具时），仅仅启动 `balatro_mcp.main()` 不会触发；单元测试固定 `BALATRO_AUTO_OVERLAY=0` 并把日志路径隔离到 `tmp_path`。手动启动的悬浮窗与本 MCP 进程必须看到同一环境变量/文件；`thought_overlay.py` 需要标准库 `tkinter` 和图形桌面，无桌面环境仍可运行 MCP 与写日志，但悬浮窗无法显示。悬浮窗的 `清空` 只清屏、不删除文件；`×` 关闭后当前 MCP 进程不会自动重开。
+- **实时思考日志与悬浮窗是旁路辅助，不是对局状态：** `live_thoughts.jsonl` 由 `thought_log.append_thought()` 追加；目录不存在会尝试创建，写入失败只写 stderr、不会阻断游戏动作。`BALATRO_THOUGHT_LOG_PATH` 为相对路径时始终相对项目根目录。自动拉起只发生在 `balatro_mcp._fetch_state()` 成功解析 `gamestate` 之后（即首次实际调用 `get_state` 或任一会读取状态的游戏工具时），仅仅启动 `balatro_mcp.main()` 不会触发；单元测试固定 `BALATRO_AUTO_OVERLAY=0` 并把日志路径隔离到 `tmp_path`。手动启动的悬浮窗与本 MCP 进程必须看到同一环境变量/文件；`thought_overlay.py` 基于 `PySide6`（Qt6）与图形桌面，支持 Windows 虚拟桌面的负坐标/右侧扩展副屏；无桌面环境仍可运行 MCP 与写日志，但悬浮窗无法显示。单元测试经 `QT_QPA_PLATFORM=offscreen` 运行，不访问真实桌面；默认 `mascot.png` 不存在时不报错。悬浮窗的 `清空` 会清空当前显示与内存中的最近 50 条缓存并回到等待提示，但不会删除 `live_thoughts.jsonl`；`×` 关闭后当前 MCP 进程不会自动重开。
+- **语音播报是尽力而为的辅助功能：** `edge-tts` 默认需要联网合成，配置 Fish 后仍可能需要应对限流或网络波动，失败时会在 stderr 留下提示并回退（Fish → edge）或跳过本句；它不会阻塞或影响悬浮窗更新。连续快速产生多条 thought 时只保证播最新一条，较早的待播文本会被有意丢弃。启动时已有日志不回放，因此若在悬浮窗启动之前断线重连，只能重播启动后的新记录。WinMM MCI 播放依赖 Windows；非 Windows 或音频设备不可用时文字显示仍正常，只是听不到语音。单元测试全部 mock 网络、`edge_tts` 与 `winmm`，不会真正联网或发声。
 - `MockRPC` 覆盖常用流程与上述测试场景，但不实现全部 Balatro 规则、全部卡牌或所有异常状态组合；真实游戏请以 BalatroBot API 返回的 `gamestate` 为准。
 - 写操作发生超时/断连时，游戏状态可能已改变：返回 `RPC_TIMEOUT` 或相关 RPC 错误时，先调用 `get_state` 核对，再决定是否重试下一条操作。

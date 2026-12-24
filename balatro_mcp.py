@@ -63,7 +63,9 @@ START_STAKE_ENUMS = (
     "GOLD",
 )
 THOUGHT_FIELD_DESCRIPTION = (
-    "请每次必传：1-2句简短中文，说明本步决策理由，实时显示在解说悬浮窗"
+    "请每次必传：1-2句自然口语中文（20-45字），像玩家边打牌边跟朋友吐槽/解说；"
+    "严禁出现 D_Q/S_T/C_A/j_xxx 等牌面代码、英文小丑名、加号连写公式或精确零头算账，"
+    "直接说“几张杂牌/红桃同花/凑齐了大概四千分”。"
 )
 ThoughtText = Annotated[
     str,
@@ -377,7 +379,8 @@ def create_server(
             "SMODS_BOOSTER_OPENED，order 为完整排列）。"
             "核心铁律：每次动作前先读取并处理 state.alerts；成就模式下 "
             "start_run 禁止传 seed（必须随机种子开局）；每次调用动作工具必须传 "
-            "thought，用 1-2 句简短中文说明本步决策理由供实时悬浮窗显示；"
+            "thought，用 1-2 句自然口语中文（20-45 字）说明本步决策理由，"
+            "供实时悬浮窗显示并可直接朗读；"
             "对局期间只允许使用 mcp__balatro__* 工具和上下文压缩工具 compress。"
             "默认仅在 MENU 或 GAME_OVER 时可用 start_run 开新局；"
             "对局进行中传 force=True 才会主动弃局重开。"

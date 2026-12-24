@@ -1590,10 +1590,19 @@ def test_server_instructions_and_action_tool_thought_schemas() -> None:
         "state.alerts",
         "start_run 禁止传 seed",
         "每次调用动作工具必须传 thought",
+        "自然口语中文",
         "mcp__balatro__*",
         "compress",
     ):
         assert phrase in instructions
+    for phrase in (
+        "自然口语中文",
+        "20-45字",
+        "D_Q/S_T/C_A/j_xxx",
+        "严禁",
+        "四千分",
+    ):
+        assert phrase in balatro_mcp.THOUGHT_FIELD_DESCRIPTION
     assert instructions.rstrip().endswith(
         "默认仅在 MENU 或 GAME_OVER 时可用 start_run 开新局；"
         "对局进行中传 force=True 才会主动弃局重开。"
