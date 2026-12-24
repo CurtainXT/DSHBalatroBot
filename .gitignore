@@ -13,6 +13,7 @@ dist/
 
 # Local runtime data and secrets
 memory.json
+live_thoughts.jsonl
 *.tmp
 .env
 .env.*

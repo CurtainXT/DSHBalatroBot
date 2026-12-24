@@ -22,9 +22,11 @@ dev = [
 py-modules = [
     "balatro_mcp",
     "balatro_rpc",
+    "joker_data",
     "models",
     "mock_rpc",
     "run_notes",
+    "thought_log",
 ]
 
 [tool.pytest.ini_options]

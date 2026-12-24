@@ -5,6 +5,7 @@
 - MCP Server 本身使用 **stdio**，不监听网络端口。
 - 真实模式默认连接 BalatroBot Mod 的 **`http://127.0.0.1:12346/`**；这个 HTTP 端点由 BalatroBot 提供，不由本项目的 MCP Server 提供。
 - 所有 MCP 列表索引都是 **0-based**；BalatroBot RPC 同样使用 0-based。
+- 7 个动作工具支持 `thought`（1–2 句中文决策理由）：日志写入项目根目录的 `live_thoughts.jsonl`，并可由 `thought_overlay.py` 实时显示。
 
 ## 1. 项目简介与架构
 
@@ -22,13 +23,15 @@ balatro_mcp.py ── RPCBackend.call(method, params) ──┬─ MOCK_MODE 开
 
 | 文件 | 职责 |
 | --- | --- |
-| `balatro_mcp.py` | `FastMCP` 服务与 10 个工具；`main()` 以 stdio 启动。多数写工具先读取最新 `gamestate`，再在本地校验阶段、索引、排列或卡包选项；`start_run` 先校验 `deck`/`stake`/`seed`/`force`，再读取最新状态，并支持 `force=True` 主动弃局重开。所有业务错误、RPC 错误和笔记错误都会转成统一的结果信封。 |
+| `balatro_mcp.py` | `FastMCP` 服务与 10 个工具；`main()` 仅以 stdio 启动，首次成功读取并解析 `gamestate` 后才尝试自动拉起实时思考悬浮窗，单纯启动 MCP/DSH 不会弹窗。多数写工具先读取最新 `gamestate`，再在本地校验阶段、索引、排列或卡包选项；7 个动作工具在本地校验通过后、发送写 RPC 前记录 `thought`。`start_run` 先校验 `deck`/`stake`/`seed`/`force`，再读取最新状态，并支持 `force=True` 主动弃局重开。所有业务错误、RPC 错误和笔记错误都会转成统一的结果信封。 |
 | `balatro_rpc.py` | 基于 `httpx` 的异步 JSON-RPC 2.0 客户端 `BalatroRPC`；负责超时、读操作重试、连接前写重试、错误分类，以及 `health()` / `gamestate()`。`create_rpc()` 根据 `MOCK_MODE` 选择真实客户端或 `MockRPC`。 |
 | `mock_rpc.py` | 离线 `MockRPC`：用与真实后端相同的 `call(method, params)` 接口模拟选盲注、出牌、弃牌、结算、商店、优惠券、重掷、开包、消耗牌和 Boss 限制等流程。用于联调和自动化测试，不是完整的 Balatro 规则引擎。 |
 | `models.py` | 宽松兼容 BalatroBot 返回的原始 `gamestate`（`RawGameState` 等），并投影成供决策使用的精简 `StateView`；提供 `shop_offers()` 统一商店候选列表与索引，并结合 `joker_data.py` 输出小丑稀有度与 `alerts` 提醒。 |
 | `joker_data.py` | 从本机 `Balatro.exe` 内嵌 `game.lua` 的 `P_CENTERS` 只读解析得到的 150 张小丑静态稀有度字典 `JOKER_RARITIES`（Common / Uncommon / Rare / Legendary），以及 `XMULT_JOKERS`、`PLUS_MULT_JOKERS`、`POSITION_SENSITIVE_JOKERS` 轻量分类集合。 |
 | `run_notes.py` | 跨局笔记持久化：默认写项目根目录的 `memory.json`；追加带 UTC 时间戳的记录，单条笔记最长 4000 字符，使用进程内锁与同目录临时文件原子替换；读到损坏文件只报错、不会覆盖。 |
-| `tests/` | `pytest` 自动化测试（模型、笔记、RPC 客户端、MCP 工具与 stdio 冒烟）。 |
+| `thought_log.py` | 实时思考日志与悬浮窗自动拉起：`append_thought()` 以线程锁追加 `live_thoughts.jsonl`，写失败只写 stderr；`ensure_overlay_running()` 用命名互斥量判重，优先同目录 `pythonw.exe` 以无窗口后台方式拉起悬浮窗，每个 MCP 进程最多尝试一次。 |
+| `thought_overlay.py` | 标准库 `tkinter` 只读解说悬浮窗：默认置顶、半透明、右上显示，250ms 增量轮询思考日志；控制条可切换置顶、透明度、字号、清空屏幕和关闭，控制条可拖动、右下角可缩放；同名互斥量保证单实例。 |
+| `tests/` | `pytest` 自动化测试（模型、笔记、RPC 客户端、MCP 工具、stdio 冒烟、实时思考日志与悬浮窗）。 |
 | `pyproject.toml` | 项目元数据、依赖和 pytest 配置。 |
 
 服务的工具名固定为：`get_state`、`select_blind`、`play_cards`、`discard_cards`、`reorder_jokers`、`reorder_hand`、`shop_action`、`save_run_note`、`read_run_notes`、`start_run`。
@@ -86,7 +89,7 @@ curl -s -X POST http://127.0.0.1:12346/ -H "Content-Type: application/json" \
 
 ## 3. 环境变量速查表
 
-业务代码只会读取下表中的 **5 个**环境变量；不会自动加载 `.env` 文件。请在 Shell 或 MCP 客户端的 `env` 中显式设置。
+本项目读取下表中的 **7 个可配置环境变量**；不会自动加载 `.env` 文件。请在 Shell 或 MCP 客户端的 `env` 中显式设置。
 
 | 环境变量 | 默认值 | 用途与取值 |
 | --- | --- | --- |
@@ -95,8 +98,10 @@ curl -s -X POST http://127.0.0.1:12346/ -H "Content-Type: application/json" \
 | `BALATROBOT_TIMEOUT` | `30.0` | 单次 HTTP 请求超时（秒）。意外值、非数字或 `<= 0` 回退到 `30.0`。 |
 | `BALATROBOT_RETRIES` | `2` | 只读方法（`health`、`gamestate`、`rpc.discover`）的额外重试次数。意外值或负数回退到默认值 `2`。 |
 | `BALATRO_MEMORY_PATH` | `<项目根目录>\memory.json` | 笔记文件路径。相对路径相对项目根目录（不是当前工作目录）；支持 `~`；空字符串回退默认路径。 |
+| `BALATRO_THOUGHT_LOG_PATH` | `<项目根目录>\live_thoughts.jsonl` | 实时思考 JSONL 路径。相对路径相对项目根目录；空字符串或未设置回退默认路径。MCP Server 与手动启动的悬浮窗必须指向同一文件。 |
+| `BALATRO_AUTO_OVERLAY` | 开启（Mock 模式除外） | 自动拉起悬浮窗开关。值为 `0`、`false` 或 `off`（忽略首尾空白与大小写）时关闭；`MOCK_MODE` 开启时默认不拉起，只有显式值为 `1` 才会覆盖。`pytest` 进程因 `PYTEST_CURRENT_TEST` 存在而自动跳过。 |
 
-补充：写操作的重试数固定默认为 `1`，且只对“连接尚未建立”的错误重试，不会在写请求可能已送达后盲目重放；`retry_backoff=0.25` 秒是 `BalatroRPC` 的构造参数，不是环境变量。`BALATROBOT_RETRIES` 不控制写重试次数。
+补充：写操作的重试数固定默认为 `1`，且只对“连接尚未建立”的错误重试，不会在写请求可能已送达后盲目重放；`retry_backoff=0.25` 秒是 `BalatroRPC` 的构造参数，不是环境变量。`BALATROBOT_RETRIES` 不控制写重试次数。`PYTEST_CURRENT_TEST` 是 `pytest` 自动写入的环境标志，本项目只读取它以跳过自动拉起悬浮窗，不是可配置项。
 
 ## 4. 启动、模式切换与测试
 
@@ -149,9 +154,27 @@ $env:BALATROBOT_URL = "http://127.0.0.1:12346"  # 可选，默认即此值
 .\.venv\Scripts\python.exe -m pytest -v
 ```
 
-当前基线为 **175 个测试全部通过**：`tests/test_models.py`（16）、`tests/test_jokers.py`（33）、`tests/test_run_notes.py`（12）、`tests/test_rpc_client.py`（21）、`tests/test_mcp_tools.py`（93）。测试用 `tmp_path` 隔离 `BALATRO_MEMORY_PATH`；若根目录已有真实对局的 `memory.json`，测试会断言其前后字节不变，不会新建、修改或删除该文件。
+当前基线为 **200 个测试全部通过**：`tests/test_models.py`（16）、`tests/test_jokers.py`（33）、`tests/test_run_notes.py`（12）、`tests/test_rpc_client.py`（21）、`tests/test_thought_log.py`（17）、`tests/test_mcp_tools.py`（101）。测试用 `tmp_path` 隔离 `BALATRO_MEMORY_PATH` 与 `BALATRO_THOUGHT_LOG_PATH`；`test_mcp_tools.py` 还通过 `BALATRO_AUTO_OVERLAY=0` 防止测试触发真实悬浮窗。若根目录已有真实对局的 `memory.json`，测试会断言其前后字节不变，不会新建、修改或删除该文件；stdio 子进程测试也断言根目录 `live_thoughts.jsonl` 前后字节不变。
 
 **Windows / 沙箱注意：** `tests/test_mcp_tools.py` 中的 stdio 冒烟测试会用 `PythonStdioTransport` 实际拉起一个 Python 子进程并建立 stdio 管道。在 DSH 等受限沙箱中运行时，需要允许创建子进程/管道的权限（本仓库验收时以 `danger-full-access` 运行全量测试）；否则该用例可能因 `WinError 5`（拒绝访问）失败。普通 Windows 终端不受此限制。
+
+### 4.4 实时思考悬浮窗
+
+- **自动拉起**：仅仅通过 `python balatro_mcp.py` 或 DSH 的 stdio MCP 配置启动 MCP 进程不会弹窗，调用 `save_run_note` / `read_run_notes` 也不会触发；只有实际调用游戏工具并首次成功读取、解析 `gamestate` 后，`_fetch_state()` 才调用 `ensure_overlay_running()`（`get_state` 与各动作工具均经过它）。非 Mock 模式默认自动启动；`MOCK_MODE` 开启时默认不启动（即使调用 `get_state` 也不会弹窗），仅在显式 `BALATRO_AUTO_OVERLAY=1` 时覆盖。`pytest` 进程（存在 `PYTEST_CURRENT_TEST`）一律不自动启动。
+- **单实例**：悬浮窗持有命名互斥量 `Local\BalatroBotThoughtOverlay`；已有实例时自动拉起直接跳过，手动启动的新进程也会静默退出。每个 MCP 进程最多尝试自动拉起一次，若你关闭悬浮窗，要重连 MCP 或手动启动才会再次出现。
+- **手动启动**：双击 `start_overlay.bat`（优先使用 `.venv\Scripts\pythonw.exe`，不存在时回退 `python.exe`），或在项目根目录执行：
+
+```powershell
+.\start_overlay.bat
+# 或直接运行（需要保留控制台时）
+.\.venv\Scripts\python.exe .\thought_overlay.py
+# 指定日志文件
+.\.venv\Scripts\python.exe .\thought_overlay.py --log .\live_thoughts.jsonl
+```
+
+悬浮窗只读取思考日志，不修改日志或游戏状态；文件尚不存在时显示等待提示，之后每 250ms 增量读取。`--log` 未指定时按 `BALATRO_THOUGHT_LOG_PATH`、默认 `live_thoughts.jsonl` 的顺序解析（与 MCP Server 一致）。请在启动悬浮窗的同一 Shell 中设置相同的 `BALATRO_THOUGHT_LOG_PATH`，否则两者可能读/写不同文件。
+
+- **界面与操作**：默认 420×280、位于屏幕右上方偏下、深色半透明（0.84）、置顶、微软雅黑。顶部控制条可拖动，右下角拖动可缩放；按钮依次为 `置顶`（切换置顶）、`透明`（0.92 / 0.82 / 0.68 循环）、`A-` / `A+`（字号 8–20）、`清空`（只清屏幕，不删日志文件）、`×`（关闭悬浮窗，不停止 MCP）。日志按动作着色：出牌绿、弃牌橙、商店金、重排紫、选盲/开局浅蓝；每条显示为 `[HH:MM:SS A<底注>·R<回合> 动作] 思考内容`，新消息自动滚到底部。
 
 ## 5. 10 个 MCP 工具速查
 
@@ -159,6 +182,7 @@ $env:BALATROBOT_URL = "http://127.0.0.1:12346"  # 可选，默认即此值
 
 - `indices`、`order`、`target_index`、`card_indices` 中的元素都是整数（不能是字符串或浮点数），全部 **0-based**，直接对应当前返回列表中的位置；不需要加 1。
 - 除 `start_run` 的参数会在读取状态前先校验外，每次写操作先读取最新 `gamestate` 并在本地校验；成功时返回新 `state`。购买、出售或使用后列表会变化，下一次操作应以最新 `get_state`/上次返回的 `state` 为准。
+- **`thought` 思考参数（7 个动作工具）**：`select_blind`、`play_cards`、`discard_cards`、`reorder_jokers`、`reorder_hand`、`shop_action`、`start_run` 的签名末尾都有 `thought: str = ""`，schema 描述为“请每次必传：1-2句简短中文，说明本步决策理由，实时显示在解说悬浮窗”。成就 Agent 每次调用这 7 个工具都必须传；为向后兼容，schema 层默认空字符串，空值或纯空白不写日志。写入发生在本地参数/阶段校验通过之后、发送写 RPC 之前；被拦截的调用不会留下日志。记录字段为 `ts`（本地 `HH:MM:SS`）、`ante`、`round`、`action`、`thought`；`shop_action` 的 `action` 细分为 `shop:buy` / `shop:sell` / `shop:use` / `shop:reroll` / `shop:next_round`。`thought` 不会发给 BalatroBot，也不影响返回信封；日志写入失败只向 stderr 打印提示，动作仍继续。`get_state`、`save_run_note`、`read_run_notes` 没有 `thought` 参数。
 - 业务层统一返回：
 
 ```json
@@ -199,19 +223,19 @@ $env:BALATROBOT_URL = "http://127.0.0.1:12346"  # 可选，默认即此值
 | 工具 | 参数 | 行为与限制 |
 | --- | --- | --- |
 | `get_state()` | 无 | 只读；返回 `{ok: true, state: StateView}`。 |
-| `select_blind(action)` | `action`: `"play"` 或 `"skip"` | 仅 `BLIND_SELECT`。`play`→RPC `select`，进入选牌；`skip`→RPC `skip`，仅可在非 Boss 盲注使用，成功后会跳过当前盲注并继续留在 `BLIND_SELECT`。Boss 跳过返回 `NOT_ALLOWED`。 |
-| `play_cards(indices)` | `indices`: `list[int]`，当前手牌的 1–5 张 | 仅 `SELECTING_HAND`；不能为空、重复或越界。→RPC `play {"cards": indices}`；返回新状态（可能仍是 `SELECTING_HAND`，或进入 `ROUND_EVAL` / `GAME_OVER`）。 |
-| `discard_cards(indices)` | `indices`: `list[int]`，当前手牌的 1–5 张 | 仅 `SELECTING_HAND`，且 `discards_left > 0`；→RPC `discard {"cards": indices}`，返回补牌后的新状态。 |
-| `reorder_jokers(order)` | `order`: `list[int]`，完整排列 | 允许 `SELECTING_HAND`、`SHOP`、`SMODS_BOOSTER_OPENED`；没有小丑牌时返回 `NOT_ALLOWED`。`order` 必须恰为 `0..len(jokers)-1` 的完整排列，表示新顺序对应的旧索引，例如 `[1, 0]` 交换前两张。→RPC `rearrange {"jokers": order}`。 |
-| `reorder_hand(order)` | `order`: `list[int]`，完整排列 | 仅允许 `SELECTING_HAND`、`SMODS_BOOSTER_OPENED`；其他阶段返回 `INVALID_STATE`，没有手牌时返回 `NOT_ALLOWED`。`order` 必须恰为 `0..len(hand)-1` 的完整排列，表示新位置对应的旧 0-based 索引（例如 `[1, 0]` 交换前两张）；非法排列返回 `BAD_REQUEST` 且不发写 RPC。→RPC `rearrange {"hand": order}`。 |
-| `shop_action(action, target_index=None, card_indices=None)` | `action`: `"buy"` / `"sell"` / `"reroll"` / `"use"` / `"next_round"`；其余两个参数的索引规则见 5.4 | 商店交易、消耗牌/开包选项与牌局推进；各 action 的阶段、索引和 RPC 映射见下方。 |
+| `select_blind(action, thought="")` | `action`: `"play"` 或 `"skip"`；`thought`: `str` | 仅 `BLIND_SELECT`。`play`→RPC `select`，进入选牌；`skip`→RPC `skip`，仅可在非 Boss 盲注使用，成功后会跳过当前盲注并继续留在 `BLIND_SELECT`。Boss 跳过返回 `NOT_ALLOWED`。日志 action 为 `select_blind`。 |
+| `play_cards(indices, thought="")` | `indices`: `list[int]`，当前手牌的 1–5 张；`thought`: `str` | 仅 `SELECTING_HAND`；不能为空、重复或越界。→RPC `play {"cards": indices}`；返回新状态（可能仍是 `SELECTING_HAND`，或进入 `ROUND_EVAL` / `GAME_OVER`）。日志 action 为 `play_cards`。 |
+| `discard_cards(indices, thought="")` | `indices`: `list[int]`，当前手牌的 1–5 张；`thought`: `str` | 仅 `SELECTING_HAND`，且 `discards_left > 0`；→RPC `discard {"cards": indices}`，返回补牌后的新状态。日志 action 为 `discard_cards`。 |
+| `reorder_jokers(order, thought="")` | `order`: `list[int]`，完整排列；`thought`: `str` | 允许 `SELECTING_HAND`、`SHOP`、`SMODS_BOOSTER_OPENED`；没有小丑牌时返回 `NOT_ALLOWED`。`order` 必须恰为 `0..len(jokers)-1` 的完整排列，表示新顺序对应的旧索引，例如 `[1, 0]` 交换前两张。→RPC `rearrange {"jokers": order}`。日志 action 为 `reorder_jokers`。 |
+| `reorder_hand(order, thought="")` | `order`: `list[int]`，完整排列；`thought`: `str` | 仅允许 `SELECTING_HAND`、`SMODS_BOOSTER_OPENED`；其他阶段返回 `INVALID_STATE`，没有手牌时返回 `NOT_ALLOWED`。`order` 必须恰为 `0..len(hand)-1` 的完整排列，表示新位置对应的旧 0-based 索引（例如 `[1, 0]` 交换前两张）；非法排列返回 `BAD_REQUEST` 且不发写 RPC。→RPC `rearrange {"hand": order}`。日志 action 为 `reorder_hand`。 |
+| `shop_action(action, target_index=None, card_indices=None, thought="")` | `action`: `"buy"` / `"sell"` / `"reroll"` / `"use"` / `"next_round"`；其余两个参数的索引规则见 5.4；`thought`: `str` | 商店交易、消耗牌/开包选项与牌局推进；各 action 的阶段、索引和 RPC 映射见下方。日志 action 为 `shop:<action>`；仅在校验通过后、发送写 RPC 前记录。 |
 | `save_run_note(note)` | `note`: `str` | 去掉首尾空白后必须非空且 ≤ 4000 字符；追加一条 `{"created_at": "<UTC ISO8601 Z>", "note": "..."}` 到 `memory.json`。成功：`{"ok": true, "count": N, "note": {"created_at": "...", "note": "..."}}`。 |
 | `read_run_notes()` | 无 | 读取全部笔记。文件不存在时成功返回 `{"ok": true, "count": 0, "notes": []}`；文件损坏返回 `ok: false`、`code: "MEMORY_CORRUPT"`，且不会覆盖原文件。成功：`{"ok": true, "count": N, "notes": [...]}`。 |
-| `start_run(deck="RED", stake="WHITE", seed=None, force=False)` | `deck`/`stake`: 枚举字符串；`seed`: 可选非空、非纯空白字符串；`force`: `bool` | `MENU` → RPC `start`；`GAME_OVER` 先 RPC `menu`，轮询确认进入 `MENU` 并等待约 0.5 秒后再 `start`。对局进行中 `force=False` 返回 `INVALID_STATE` 且零写 RPC；`force=True` 先 `menu` 再 `start`（主动弃局重开）。参数非法时在任何 RPC 之前返回 `BAD_REQUEST`。详见 5.5。 |
+| `start_run(deck="RED", stake="WHITE", seed=None, force=False, thought="")` | `deck`/`stake`: 枚举字符串；`seed`: 可选非空、非纯空白字符串；`force`: `bool`；`thought`: `str` | `MENU` → RPC `start`；`GAME_OVER` 先 RPC `menu`，轮询确认进入 `MENU` 并等待约 0.5 秒后再 `start`。对局进行中 `force=False` 返回 `INVALID_STATE` 且零写 RPC；`force=True` 先 `menu` 再 `start`（主动弃局重开）。参数非法时在任何 RPC 之前返回 `BAD_REQUEST`；通过状态校验后、首次写 RPC 前记录 `start_run` 日志。详见 5.5。 |
 
 ### 5.4 `shop_action` 的索引与阶段映射
 
-签名：`shop_action(action, target_index=None, card_indices=None)`。`target_index` 必须为整数或省略，`card_indices` 必须为整数列表或省略（传 `[]` 也会被拒绝）。下表里的“禁止”表示传入非 `None` 值会返回 `BAD_REQUEST`，不会发出写 RPC。
+签名：`shop_action(action, target_index=None, card_indices=None, thought="")`。`target_index` 必须为整数或省略，`card_indices` 必须为整数列表或省略（传 `[]` 也会被拒绝）。`thought` 不参与 RPC 参数，仅在合法写操作前记录为 `shop:<action>` 日志。下表里的“禁止”表示传入非 `None` 值会返回 `BAD_REQUEST`，不会发出写 RPC。
 
 | `action` | 允许阶段 | `target_index` 的含义 | `card_indices` 的含义 | 对应 RPC |
 | --- | --- | --- | --- | --- |
@@ -233,7 +257,7 @@ $env:BALATROBOT_URL = "http://127.0.0.1:12346"  # 可选，默认即此值
 
 ### 5.5 `start_run`：开新局、从 GAME_OVER 重开或主动弃局重开
 
-签名：`start_run(deck="RED", stake="WHITE", seed=None, force=False)`。未指明时 `deck="RED"`、`stake="WHITE"`、`seed=None`、`force=False`。
+签名：`start_run(deck="RED", stake="WHITE", seed=None, force=False, thought="")`。未指明时 `deck="RED"`、`stake="WHITE"`、`seed=None`、`force=False`、`thought=""`。`thought` 在全部参数与状态校验通过后、第一次写 RPC（`menu` 或 `start`）之前记录一次，action 为 `start_run`。
 
 - **先校验参数，再读取状态。**`deck`/`stake`/`seed`（以及 `force`）在读取 `gamestate`、发送任何 RPC 之前校验完成；任何参数非法都会返回 `BAD_REQUEST`，不读状态、不写 RPC，也不会因为 `force=True` 而先弃局。
 - 参数通过后才读取最新 `gamestate`：
@@ -273,23 +297,24 @@ $env:BALATROBOT_URL = "http://127.0.0.1:12346"  # 可选，默认即此值
 ```
 
 - 如果项目不在 `E:\DSH_WorkSpace\BalatroBotWorkspace`，把 `command`、`args`、`cwd` 及下方可选路径替换成实际绝对路径；JSON 字符串中的反斜杠要写成 `\\`。
-- `MOCK_MODE` 的值必须是字符串 `"1"` 或 `"0"`。上面的片段是 **Mock 模式**；真实游戏模式把 `"MOCK_MODE": "1"` 改为 `"MOCK_MODE": "0"`（或删掉该键），并确保 BalatroBot API 正在运行。也可在 `env` 中显式加入 `BALATROBOT_URL`、`BALATROBOT_TIMEOUT`、`BALATROBOT_RETRIES`、`BALATRO_MEMORY_PATH`，取值见第 3 节。
+- `MOCK_MODE` 的值必须是字符串 `"1"` 或 `"0"`。上面的片段是 **Mock 模式**；真实游戏模式把 `"MOCK_MODE": "1"` 改为 `"MOCK_MODE": "0"`（或删掉该键），并确保 BalatroBot API 正在运行。也可在 `env` 中显式加入 `BALATROBOT_URL`、`BALATROBOT_TIMEOUT`、`BALATROBOT_RETRIES`、`BALATRO_MEMORY_PATH`、`BALATRO_THOUGHT_LOG_PATH`、`BALATRO_AUTO_OVERLAY`，取值见第 3 节。
 - 以 `balatro` 注册后，DSH 中工具通常显示为 `mcp__balatro__get_state`、`mcp__balatro__shop_action` 等（前缀由客户端的 MCP server 名称决定）。修改配置或 `env` 后重新加载/重连该 MCP 服务器。
 
 ## 7. 首次联调验收清单
 
-按顺序执行，每步都先看返回的 `ok` 与 `state`：
+按顺序执行，每步都先看返回的 `ok` 与 `state`。所有动作工具都按第 5 节要求传入简短的 `thought`（下面示例已附上）；把 `BALATRO_THOUGHT_LOG_PATH` 指向同一个文件后，可在第 4.4 节的悬浮窗里看到这些解说。
 
 1. **检查真实 API 连通性（仅真实模式）**：用第 2.3 节的 PowerShell 命令分别调用 `health` 与 `gamestate`，确认 `result.status == "ok"` 且能读到 `result.state`。Mock 模式跳过此步，直接进入第 2 步。
-2. **读取初始状态**：在 DSH 调用 `get_state`（即 `mcp__balatro__get_state`，参数 `{}`）。Mock 初次应看到 `state.state == "SELECTING_HAND"`、`current_blind == "small"`、`blind_target == 300`、`money == 20`、`hands_left == 4`、`discards_left == 3`；真实游戏可能在 `BLIND_SELECT`，以实际返回为准。若真实游戏当前是主菜单（`MENU`）或 `GAME_OVER`，可先调用 `start_run({})` 开一局默认的红色牌组/白色赌注新局，再确认 `state == "BLIND_SELECT"`、`round_num == 0`、`money == 4`；若明确要放弃当前进行中的对局，才调用 `start_run({"force": true})`（详见 5.5；Steamodded 实机若报 `UPSTREAM_INCOMPATIBLE`，见第 8 节的 `start.lua` 兼容说明）。
-3. **选盲注并出牌**：如果 `state.state == "BLIND_SELECT"`，先调用 `select_blind({"action": "play"})`。进入 `SELECTING_HAND` 后，Mock 可直接调用 `play_cards({"indices": [0, 1, 2, 3, 4]})`，预期进入 `ROUND_EVAL`（当前 Mock 的初始手牌足以过小盲）；真实游戏请按手牌选择 1–5 个合法索引，若仍为 `SELECTING_HAND` 就继续出牌/弃牌，直到 `ROUND_EVAL`。
-4. **结算并做一次商店操作**：在 `ROUND_EVAL` 调用 `shop_action({"action": "next_round"})`（映射为 `cash_out`，应进入 `SHOP`；Mock 此时 `money == 27`）。随后例如 `shop_action({"action": "buy", "target_index": 0})` 买第一个商店报价，确认 `ok: true`、`money` 减少且 `state.shop` 已更新；再试一次 `shop_action({"action": "reroll"})`，确认 `reroll_cost` 按返回结果变化。真实游戏按 `state.shop` 的 `kind`/`price` 选择当前买得起的索引。
+2. **读取初始状态**：在 DSH 调用 `get_state`（即 `mcp__balatro__get_state`，参数 `{}`）。Mock 初次应看到 `state.state == "SELECTING_HAND"`、`current_blind == "small"`、`blind_target == 300`、`money == 20`、`hands_left == 4`、`discards_left == 3`；真实游戏可能在 `BLIND_SELECT`，以实际返回为准。若真实游戏当前是主菜单（`MENU`）或 `GAME_OVER`，可先调用 `start_run({"thought": "主菜单开一局默认红色牌组"})` 开一局默认的红色牌组/白色赌注新局，再确认 `state == "BLIND_SELECT"`、`round_num == 0`、`money == 4`；若明确要放弃当前进行中的对局，才调用 `start_run({"force": true, "thought": "主动弃局，重开默认新局"})`（详见 5.5；Steamodded 实机若报 `UPSTREAM_INCOMPATIBLE`，见第 8 节的 `start.lua` 兼容说明）。
+3. **选盲注并出牌**：如果 `state.state == "BLIND_SELECT"`，先调用 `select_blind({"action": "play", "thought": "选择小盲，开始本轮"})`。进入 `SELECTING_HAND` 后，Mock 可直接调用 `play_cards({"indices": [0, 1, 2, 3, 4], "thought": "手牌已成皇家同花顺，直接打出"})`，预期进入 `ROUND_EVAL`（当前 Mock 的初始手牌足以过小盲）；真实游戏请按手牌选择 1–5 个合法索引，若仍为 `SELECTING_HAND` 就继续出牌/弃牌，直到 `ROUND_EVAL`。
+4. **结算并做一次商店操作**：在 `ROUND_EVAL` 调用 `shop_action({"action": "next_round", "thought": "结算本轮奖励并进入商店"})`（映射为 `cash_out`，应进入 `SHOP`；Mock 此时 `money == 27`）。随后例如 `shop_action({"action": "buy", "target_index": 0, "thought": "买第一个商店报价补充战力"})` 买第一个商店报价，确认 `ok: true`、`money` 减少且 `state.shop` 已更新；再试一次 `shop_action({"action": "reroll", "thought": "重掷商店寻找更合适的牌"})`，确认 `reroll_cost` 按返回结果变化。真实游戏按 `state.shop` 的 `kind`/`price` 选择当前买得起的索引。
 5. **写入并读回笔记**：调用 `save_run_note({"note": "首次联调：小盲已过，记录当前路线"})`，确认返回 `ok: true`、`count` 增加且含 UTC 的 `created_at`；再调用 `read_run_notes({})`，确认能读回同一条。检查默认项目根目录的 `memory.json`（或 `BALATRO_MEMORY_PATH` 指向的文件）内容为 `{"notes": [...]}`。
-6. **推进到下一轮**：在 `SHOP` 调用 `shop_action({"action": "next_round"})`，确认 `state.state == "BLIND_SELECT"`；再调用一次 `get_state` 核对新的阶段/回合信息。最后用 `git status --short` 确认本地 `memory.json` 未进入版本控制（已在 `.gitignore` 中）。
+6. **推进到下一轮**：在 `SHOP` 调用 `shop_action({"action": "next_round", "thought": "商店结束，前往下一轮盲注选择"})`，确认 `state.state == "BLIND_SELECT"`；再调用一次 `get_state` 核对新的阶段/回合信息。最后用 `git status --short` 确认本地 `memory.json` 与 `live_thoughts.jsonl` 未进入版本控制（均已在 `.gitignore` 中）。
 
 ## 8. 已知边界
 
 - 自动化测试以 `MockRPC` 和 `httpx.MockTransport` 为主；本项目已在本机用 Balatro + Lovely v0.9.0 + Steamodded 26.1002.0 + BalatroBot v1.5.2 完成一次真实 API 首轮联调（读取状态、选盲注、出牌、商店操作、笔记读写与推进到下一盲注）。修复 `start.lua` 的 `viewed_back` 兼容问题并重启游戏后，又实机验证了 `MENU → start_run` 与 `GAME_OVER → menu → start_run`（`BLUE` / `RED` / `seed="GAMEOVER-FIX"`）均成功。真实环境仍请按第 2、7 节检查。
 - **本机 `cash_out.lua` 本地补丁（BalatroBot Issue #231，`ROUND_EVAL` 结算抢跑）：** 已修改已安装的 `%AppData%\Balatro\Mods\balatrobot\src\lua\endpoints\cash_out.lua`。门控在 `G.STATE ~= G.STATES.ROUND_EVAL` 时返回 `true` 退出事件；处于 `ROUND_EVAL` 时等待 `G.round_eval`、`G.GAME.current_round` 均存在且 `G.GAME.current_round.dollars ~= nil` 后，才调用 `G.FUNCS.cash_out({ config = {} })`，并保留 `cash_out_started` 防重入。没有采用 `get_UIE_by_ID("cash_out_button")`：提现按钮通过 `major = G.round_eval` 对齐，不是 `G.round_eval` 的子节点，该查找会一直返回 `nil`；改用 `dollars ~= nil` 就绪标记后，实机连发 `play` → `cash_out` 等待约 2.6 秒返回，奖励/出牌费/利息全额到账（`$10` → `$17`）。已安装文件 SHA-256：`782265384129259A50FA3A78AD0B6D92E935423D1C30ACC054005694609D0FD7`；原件备份：`C:\Users\Administrator\AppData\Roaming\Balatro\balatrobot-local-patches\cash_out.lua.before-round-eval-gate`（SHA-256 `63951E6CA25425EE3C88BE254604E32A01831D14FF522DD6C4DCAEEEB02A0CAE`）；另留 `C:\Users\Administrator\AppData\Roaming\Balatro\balatrobot-local-patches\cash_out.lua.round-eval-gate-attempt1`（SHA-256 `F28C6C5B14131C2C614C741B493A50439331BD5693B7123318402AF436FA8580`）供审计。将来升级 BalatroBot Mod 会覆盖 `start.lua` 与 `cash_out.lua`，升级后需重新应用这两项本地补丁。
+- **实时思考日志与悬浮窗是旁路辅助，不是对局状态：** `live_thoughts.jsonl` 由 `thought_log.append_thought()` 追加；目录不存在会尝试创建，写入失败只写 stderr、不会阻断游戏动作。`BALATRO_THOUGHT_LOG_PATH` 为相对路径时始终相对项目根目录。自动拉起只发生在 `balatro_mcp._fetch_state()` 成功解析 `gamestate` 之后（即首次实际调用 `get_state` 或任一会读取状态的游戏工具时），仅仅启动 `balatro_mcp.main()` 不会触发；单元测试固定 `BALATRO_AUTO_OVERLAY=0` 并把日志路径隔离到 `tmp_path`。手动启动的悬浮窗与本 MCP 进程必须看到同一环境变量/文件；`thought_overlay.py` 需要标准库 `tkinter` 和图形桌面，无桌面环境仍可运行 MCP 与写日志，但悬浮窗无法显示。悬浮窗的 `清空` 只清屏、不删除文件；`×` 关闭后当前 MCP 进程不会自动重开。
 - `MockRPC` 覆盖常用流程与上述测试场景，但不实现全部 Balatro 规则、全部卡牌或所有异常状态组合；真实游戏请以 BalatroBot API 返回的 `gamestate` 为准。
 - 写操作发生超时/断连时，游戏状态可能已改变：返回 `RPC_TIMEOUT` 或相关 RPC 错误时，先调用 `get_state` 核对，再决定是否重试下一条操作。

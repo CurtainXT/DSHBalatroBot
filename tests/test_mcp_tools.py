@@ -13,6 +13,7 @@ from fastmcp.client.transports import PythonStdioTransport
 from fastmcp.exceptions import ToolError
 
 import balatro_mcp
+import thought_log
 from balatro_mcp import create_server
 from balatro_rpc import RPCServerError
 from mock_rpc import MockRPC
@@ -41,6 +42,16 @@ ACTIVE_GAME_PHASES = (
 )
 
 
+def _read_thought_records(path: Path) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+    return [
+        json.loads(line)
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
 class RecordingBackend:
     """把 MockRPC 的真实行为包一层，同时记录所有 RPC 调用。"""
 
@@ -63,6 +74,24 @@ class RecordingBackend:
             for method, params in self.calls
             if method != "gamestate"
         ]
+
+
+class ThoughtAwareBackend(RecordingBackend):
+    """在每次非只读写 RPC 发出前，记录当时思考日志里已有的条目。"""
+
+    def __init__(self, log_path: Path) -> None:
+        super().__init__()
+        self.log_path = log_path
+        self.thoughts_at_write: list[tuple[str, list[dict[str, Any]]]] = []
+
+    async def call(
+        self, method: str, params: dict[str, Any] | None = None
+    ) -> Any:
+        if method != "gamestate":
+            self.thoughts_at_write.append(
+                (method, _read_thought_records(self.log_path))
+            )
+        return await super().call(method, params)
 
 
 class SlowMenuBackend(RecordingBackend):
@@ -122,6 +151,10 @@ class ViewedBackErrorBackend(RecordingBackend):
 def isolated_memory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     memory_path = tmp_path / "memory.json"
     monkeypatch.setenv("BALATRO_MEMORY_PATH", str(memory_path))
+    monkeypatch.setenv(
+        "BALATRO_THOUGHT_LOG_PATH", str(tmp_path / "live_thoughts.jsonl")
+    )
+    monkeypatch.setenv("BALATRO_AUTO_OVERLAY", "0")
     return memory_path
 
 
@@ -863,6 +896,14 @@ def test_invalid_joker_permutation_is_rejected_without_writes(
         pytest.param("start_run", {"deck": 1}, id="start-deck-int"),
         pytest.param("start_run", {"force": "yes"}, id="start-force-str"),
         pytest.param("start_run", {"force": 1}, id="start-force-int"),
+        pytest.param(
+            "play_cards", {"indices": [0], "thought": 123}, id="thought-int"
+        ),
+        pytest.param(
+            "select_blind",
+            {"action": "play", "thought": ["先看小盲"]},
+            id="thought-list",
+        ),
     ],
 )
 def test_strict_input_validation_rejects_wrong_types_before_rpc(
@@ -1504,11 +1545,319 @@ def test_start_run_force_menu_timeout_does_not_send_start(
     asyncio.run(scenario())
 
 
+def test_get_state_triggers_overlay_once_after_successful_fetch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setenv("BALATRO_AUTO_OVERLAY", "1")
+    monkeypatch.setattr(thought_log, "_auto_overlay_attempted", False)
+    popen_calls: list[list[str]] = []
+    monkeypatch.setattr(thought_log, "overlay_instance_exists", lambda: False)
+    monkeypatch.setattr(
+        thought_log, "overlay_python_executable", lambda: r"C:\fake\pythonw.exe"
+    )
+    monkeypatch.setattr(
+        thought_log.subprocess,
+        "Popen",
+        lambda args, **kwargs: popen_calls.append(list(args)) or object(),
+    )
+    backend = RecordingBackend()
+    server = create_server(backend)
+
+    async def scenario() -> None:
+        async with Client(server) as client:
+            await _ok_payload(client, "save_run_note", {"note": "备注不拉起悬浮窗"})
+            assert popen_calls == []
+            await _ok_payload(client, "get_state")
+            assert len(popen_calls) == 1
+            await _ok_payload(client, "get_state")
+            await _ok_payload(
+                client,
+                "play_cards",
+                {"indices": [0, 1], "thought": "试出两张牌"},
+            )
+            assert len(popen_calls) == 1
+
+    asyncio.run(scenario())
+
+
+def test_server_instructions_and_action_tool_thought_schemas() -> None:
+    backend = RecordingBackend()
+    server = create_server(backend)
+    instructions = server.instructions
+    assert isinstance(instructions, str)
+    for phrase in (
+        "state.alerts",
+        "start_run 禁止传 seed",
+        "每次调用动作工具必须传 thought",
+        "mcp__balatro__*",
+        "compress",
+    ):
+        assert phrase in instructions
+    assert instructions.rstrip().endswith(
+        "默认仅在 MENU 或 GAME_OVER 时可用 start_run 开新局；"
+        "对局进行中传 force=True 才会主动弃局重开。"
+    )
+
+    action_tools = {
+        "select_blind",
+        "play_cards",
+        "discard_cards",
+        "reorder_jokers",
+        "reorder_hand",
+        "shop_action",
+        "start_run",
+    }
+
+    async def scenario() -> None:
+        async with Client(server) as client:
+            tools = await client.list_tools()
+            assert {tool.name for tool in tools} == EXPECTED_TOOL_NAMES
+            for tool in tools:
+                properties = tool.input_schema.get("properties", {})
+                if tool.name in action_tools:
+                    thought = properties["thought"]
+                    assert thought["type"] == "string"
+                    assert thought["default"] == ""
+                    assert (
+                        thought["description"]
+                        == balatro_mcp.THOUGHT_FIELD_DESCRIPTION
+                    )
+                    assert "thought" not in tool.input_schema.get("required", [])
+                else:
+                    assert "thought" not in properties
+
+    asyncio.run(scenario())
+
+
+def test_thought_is_logged_before_each_write_rpc(tmp_path: Path) -> None:
+    log_path = tmp_path / "live_thoughts.jsonl"
+    backend = ThoughtAwareBackend(log_path)
+    server = create_server(backend)
+
+    steps: list[tuple[str, dict[str, Any], str, str]] = [
+        (
+            "reorder_jokers",
+            {"order": [1, 0]},
+            "交换小丑顺序，让倍率先结算",
+            "reorder_jokers",
+        ),
+        (
+            "play_cards",
+            {"indices": [0, 1, 2, 3, 4]},
+            "直接打出皇家同花顺",
+            "play_cards",
+        ),
+        (
+            "shop_action",
+            {"action": "next_round"},
+            "结算进入商店",
+            "shop:next_round",
+        ),
+        (
+            "shop_action",
+            {"action": "buy", "target_index": 3},
+            "先买优惠券",
+            "shop:buy",
+        ),
+        (
+            "shop_action",
+            {"action": "sell", "target_index": 0},
+            "卖掉较弱小丑",
+            "shop:sell",
+        ),
+        (
+            "shop_action",
+            {"action": "reroll"},
+            "重掷商店",
+            "shop:reroll",
+        ),
+        (
+            "shop_action",
+            {"action": "buy", "target_index": 3},
+            "买下秘术包",
+            "shop:buy",
+        ),
+        (
+            "shop_action",
+            {"action": "use", "target_index": 2},
+            "用隐士牌加钱",
+            "shop:use",
+        ),
+        (
+            "shop_action",
+            {"action": "next_round"},
+            "前往大盲",
+            "shop:next_round",
+        ),
+        (
+            "select_blind",
+            {"action": "play"},
+            "选择大盲",
+            "select_blind",
+        ),
+        (
+            "reorder_hand",
+            {"order": [7, 6, 5, 4, 3, 2, 1, 0]},
+            "倒转手牌",
+            "reorder_hand",
+        ),
+        (
+            "discard_cards",
+            {"indices": [0, 1]},
+            "弃掉两张废牌",
+            "discard_cards",
+        ),
+    ]
+
+    async def scenario() -> None:
+        async with Client(server) as client:
+            await _ok_state(client, "get_state")
+            assert not log_path.exists()
+            for name, arguments, thought, expected_action in steps:
+                payload = await _ok_payload(
+                    client, name, {**arguments, "thought": thought}
+                )
+                assert payload["ok"] is True
+                assert payload["state"]["state"]
+            maybe_round_two = await _ok_state(
+                client, "get_state"
+            )
+            assert maybe_round_two["round_num"] == 2
+
+    asyncio.run(scenario())
+
+    records = _read_thought_records(log_path)
+    assert [record["action"] for record in records] == [
+        step[3] for step in steps
+    ]
+    assert [record["thought"] for record in records] == [
+        step[2] for step in steps
+    ]
+    assert [record["ante"] for record in records] == [1] * len(steps)
+    assert [record["round"] for record in records] == [1] * 9 + [2] * 3
+    for record in records:
+        assert re.match(r"^\d{2}:\d{2}:\d{2}$", record["ts"])
+
+    expected_methods = [
+        "rearrange",
+        "play",
+        "cash_out",
+        "buy",
+        "sell",
+        "reroll",
+        "buy",
+        "pack",
+        "next_round",
+        "select",
+        "rearrange",
+        "discard",
+    ]
+    assert [method for method, _ in backend.thoughts_at_write] == expected_methods
+    for index, (method, snapshot) in enumerate(
+        backend.thoughts_at_write, start=1
+    ):
+        assert len(snapshot) == index, (
+            f"{method} 发出前应已写入第 {index} 条 thought，实际 {len(snapshot)} 条"
+        )
+        assert snapshot[-1] == records[index - 1]
+
+
+def test_blank_or_omitted_thought_does_not_write_log(tmp_path: Path) -> None:
+    log_path = tmp_path / "live_thoughts.jsonl"
+    backend = RecordingBackend()
+    server = create_server(backend)
+
+    async def scenario() -> None:
+        async with Client(server) as client:
+            state = await _ok_state(
+                client,
+                "play_cards",
+                {"indices": [0, 1, 2, 3, 4], "thought": "  \n\t "},
+            )
+            assert state["state"] == "ROUND_EVAL"
+            assert not log_path.exists()
+            state = await _ok_state(
+                client, "shop_action", {"action": "next_round"}
+            )
+            assert state["state"] == "SHOP"
+            assert not log_path.exists()
+
+    asyncio.run(scenario())
+
+
+def test_blocked_actions_do_not_write_thought(tmp_path: Path) -> None:
+    log_path = tmp_path / "live_thoughts.jsonl"
+    backend = RecordingBackend()
+    server = create_server(backend)
+
+    async def scenario() -> None:
+        async with Client(server) as client:
+            await _assert_blocked(
+                client,
+                backend,
+                "play_cards",
+                {"indices": [99], "thought": "这张不该写入日志"},
+                expected_code="BAD_REQUEST",
+                message_part="越界",
+            )
+            assert not log_path.exists()
+            await _assert_blocked(
+                client,
+                backend,
+                "start_run",
+                {"force": False, "thought": "局内默认不该写入日志"},
+                expected_code="INVALID_STATE",
+            )
+            assert not log_path.exists()
+
+    asyncio.run(scenario())
+
+
+def test_thought_write_failure_does_not_block_action(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    blocker = tmp_path / "not_a_directory"
+    blocker.write_text("x", encoding="utf-8")
+    monkeypatch.setenv(
+        "BALATRO_THOUGHT_LOG_PATH", str(blocker / "live_thoughts.jsonl")
+    )
+    backend = RecordingBackend()
+    server = create_server(backend)
+
+    async def scenario() -> None:
+        async with Client(server) as client:
+            state = await _ok_state(
+                client,
+                "play_cards",
+                {
+                    "indices": [0, 1, 2, 3, 4],
+                    "thought": "日志写失败也要完成出牌",
+                },
+            )
+            assert state["state"] == "ROUND_EVAL"
+            assert backend.calls[-1] == (
+                "play",
+                {"cards": [0, 1, 2, 3, 4]},
+            )
+
+    asyncio.run(scenario())
+    assert "[thought_log] 无法写入思考日志" in capsys.readouterr().err
+
+
 def test_stdio_subprocess_lists_all_tools_and_calls_get_state(
     isolated_memory: Path,
+    tmp_path: Path,
 ) -> None:
     root_memory = PROJECT_ROOT / "memory.json"
     root_before = root_memory.read_bytes() if root_memory.exists() else None
+    root_thoughts = PROJECT_ROOT / "live_thoughts.jsonl"
+    root_thoughts_before = (
+        root_thoughts.read_bytes() if root_thoughts.exists() else None
+    )
+    thought_path = tmp_path / "stdio_live_thoughts.jsonl"
 
     async def scenario() -> None:
         transport = PythonStdioTransport(
@@ -1516,6 +1865,8 @@ def test_stdio_subprocess_lists_all_tools_and_calls_get_state(
             env={
                 "MOCK_MODE": "1",
                 "BALATRO_MEMORY_PATH": str(isolated_memory),
+                "BALATRO_THOUGHT_LOG_PATH": str(thought_path),
+                "BALATRO_AUTO_OVERLAY": "0",
             },
             cwd=str(PROJECT_ROOT),
             keep_alive=False,
@@ -1564,8 +1915,15 @@ def test_stdio_subprocess_lists_all_tools_and_calls_get_state(
                 "S_K",
                 "S_A",
             ]
+            assert not thought_path.exists(), "空 thought 不应在 stdio 子进程写日志"
 
     asyncio.run(scenario())
 
     root_after = root_memory.read_bytes() if root_memory.exists() else None
     assert root_after == root_before, "stdio 测试不应改动项目根目录的 memory.json"
+    root_thoughts_after = (
+        root_thoughts.read_bytes() if root_thoughts.exists() else None
+    )
+    assert root_thoughts_after == root_thoughts_before, (
+        "stdio 测试不应改动项目根目录的 live_thoughts.jsonl"
+    )

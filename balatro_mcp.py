@@ -13,10 +13,10 @@ import logging
 import os
 import sys
 from collections.abc import Mapping, Sequence
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from fastmcp import FastMCP
-from pydantic import ValidationError
+from pydantic import Field, ValidationError
 
 from balatro_rpc import BalatroRPCError, RPCBackend, create_rpc
 from models import RawGameState, StateView, shop_offers
@@ -25,6 +25,7 @@ from run_notes import (
     append_note as persist_note,
     read_notes as load_notes,
 )
+from thought_log import append_thought, ensure_overlay_running
 
 
 logger = logging.getLogger("balatrobot_mcp")
@@ -61,6 +62,13 @@ START_STAKE_ENUMS = (
     "ORANGE",
     "GOLD",
 )
+THOUGHT_FIELD_DESCRIPTION = (
+    "请每次必传：1-2句简短中文，说明本步决策理由，实时显示在解说悬浮窗"
+)
+ThoughtText = Annotated[
+    str,
+    Field(description=THOUGHT_FIELD_DESCRIPTION),
+]
 
 
 class ActionError(Exception):
@@ -164,7 +172,10 @@ def _handle_exception(exc: BaseException, *, operation: str) -> dict[str, Any]:
 
 async def _fetch_state(backend: RPCBackend) -> tuple[RawGameState, StateView]:
     payload = await backend.call("gamestate")
-    return _raw_and_view(payload)
+    raw, view = _raw_and_view(payload)
+    # 只有真实拿到并解析出游戏状态后才尝试拉起悬浮窗；仅启动 MCP/DSH 不弹窗。
+    ensure_overlay_running()
+    return raw, view
 
 
 async def _call_and_view(
@@ -175,6 +186,20 @@ async def _call_and_view(
     payload = await backend.call(method, params)
     _, view = _raw_and_view(payload)
     return view
+
+
+def _record_thought(view: StateView, action: str, thought: str) -> None:
+    """在写 RPC 发出前记录决策理由；失败只记 stderr，不影响对局。"""
+
+    try:
+        append_thought(
+            action,
+            thought,
+            ante=view.ante_num,
+            round_num=view.round_num,
+        )
+    except Exception as exc:  # noqa: BLE001 - 字幕故障不得阻断任何动作
+        print(f"[thought_log] 记录思考失败: {exc}", file=sys.stderr)
 
 
 async def _wait_for_stable_menu(backend: RPCBackend) -> StateView:
@@ -350,6 +375,10 @@ def create_server(
             "需要目标手牌的消耗牌或开包选项使用 shop_action 的 card_indices。"
             "重排手牌顺序用 reorder_hand（仅 SELECTING_HAND 或 "
             "SMODS_BOOSTER_OPENED，order 为完整排列）。"
+            "核心铁律：每次动作前先读取并处理 state.alerts；成就模式下 "
+            "start_run 禁止传 seed（必须随机种子开局）；每次调用动作工具必须传 "
+            "thought，用 1-2 句简短中文说明本步决策理由供实时悬浮窗显示；"
+            "对局期间只允许使用 mcp__balatro__* 工具和上下文压缩工具 compress。"
             "默认仅在 MENU 或 GAME_OVER 时可用 start_run 开新局；"
             "对局进行中传 force=True 才会主动弃局重开。"
         ),
@@ -379,6 +408,7 @@ def create_server(
     )
     async def select_blind(
         action: Literal["play", "skip"],
+        thought: ThoughtText = "",
     ) -> dict[str, Any]:
         try:
             if action not in {"play", "skip"}:
@@ -398,8 +428,10 @@ def create_server(
                         "NOT_ALLOWED",
                         "Boss 盲注不能跳过，请选择 play",
                     )
+                _record_thought(view, "select_blind", thought)
                 new_view = await _call_and_view(rpc, "skip")
             else:
+                _record_thought(view, "select_blind", thought)
                 new_view = await _call_and_view(rpc, "select")
             return _state_response(new_view)
         except Exception as exc:  # noqa: BLE001
@@ -413,7 +445,10 @@ def create_server(
             "GAME_OVER）。"
         ),
     )
-    async def play_cards(indices: list[int]) -> dict[str, Any]:
+    async def play_cards(
+        indices: list[int],
+        thought: ThoughtText = "",
+    ) -> dict[str, Any]:
         try:
             _, view = await _fetch_state(rpc)
             if view.state != "SELECTING_HAND":
@@ -422,6 +457,7 @@ def create_server(
                     f"当前状态 {view.state} 不能出牌，需要 SELECTING_HAND",
                 )
             selected = _validate_hand_selection(indices, len(view.hand))
+            _record_thought(view, "play_cards", thought)
             new_view = await _call_and_view(rpc, "play", {"cards": selected})
             return _state_response(new_view)
         except Exception as exc:  # noqa: BLE001
@@ -434,7 +470,10 @@ def create_server(
             "索引，1~5 张、不可重复；返回弃牌后的新状态。"
         ),
     )
-    async def discard_cards(indices: list[int]) -> dict[str, Any]:
+    async def discard_cards(
+        indices: list[int],
+        thought: ThoughtText = "",
+    ) -> dict[str, Any]:
         try:
             _, view = await _fetch_state(rpc)
             if view.state != "SELECTING_HAND":
@@ -447,6 +486,7 @@ def create_server(
                 raise ActionError(
                     "NOT_ALLOWED", "本回合已没有弃牌次数（discards_left=0）"
                 )
+            _record_thought(view, "discard_cards", thought)
             new_view = await _call_and_view(rpc, "discard", {"cards": selected})
             return _state_response(new_view)
         except Exception as exc:  # noqa: BLE001
@@ -460,7 +500,10 @@ def create_server(
             "可在 SELECTING_HAND、SHOP 或开卡包阶段使用。"
         ),
     )
-    async def reorder_jokers(order: list[int]) -> dict[str, Any]:
+    async def reorder_jokers(
+        order: list[int],
+        thought: ThoughtText = "",
+    ) -> dict[str, Any]:
         try:
             _, view = await _fetch_state(rpc)
             if view.state not in ACTIVE_STATES:
@@ -472,6 +515,7 @@ def create_server(
             if len(view.jokers) == 0:
                 raise ActionError("NOT_ALLOWED", "当前没有小丑牌可重排")
             normalized = _validate_order(order, len(view.jokers))
+            _record_thought(view, "reorder_jokers", thought)
             new_view = await _call_and_view(
                 rpc, "rearrange", {"jokers": normalized}
             )
@@ -487,7 +531,10 @@ def create_server(
             "交换前两张；仅可在 SELECTING_HAND 或开卡包阶段使用。"
         ),
     )
-    async def reorder_hand(order: list[int]) -> dict[str, Any]:
+    async def reorder_hand(
+        order: list[int],
+        thought: ThoughtText = "",
+    ) -> dict[str, Any]:
         try:
             _, view = await _fetch_state(rpc)
             if view.state not in {"SELECTING_HAND", "SMODS_BOOSTER_OPENED"}:
@@ -499,6 +546,7 @@ def create_server(
             if len(view.hand) == 0:
                 raise ActionError("NOT_ALLOWED", "当前没有手牌可重排")
             normalized = _validate_order(order, len(view.hand), "手牌")
+            _record_thought(view, "reorder_hand", thought)
             new_view = await _call_and_view(
                 rpc, "rearrange", {"hand": normalized}
             )
@@ -525,6 +573,7 @@ def create_server(
         action: Literal["buy", "sell", "reroll", "use", "next_round"],
         target_index: int | None = None,
         card_indices: list[int] | None = None,
+        thought: ThoughtText = "",
     ) -> dict[str, Any]:
         try:
             raw, view = await _fetch_state(rpc)
@@ -541,6 +590,7 @@ def create_server(
                     target_index, total=len(offers), label="商店购买"
                 )
                 offer = offers[index]
+                _record_thought(view, "shop:buy", thought)
                 new_view = await _call_and_view(
                     rpc, "buy", {offer.kind: offer.kind_index}
                 )
@@ -562,6 +612,7 @@ def create_server(
                     params: dict[str, Any] = {"joker": index}
                 else:
                     params = {"consumable": index - joker_count}
+                _record_thought(view, "shop:sell", thought)
                 new_view = await _call_and_view(rpc, "sell", params)
                 return _state_response(new_view)
 
@@ -573,6 +624,7 @@ def create_server(
                         "INVALID_STATE",
                         f"当前状态 {view.state} 不能重掷商店，需要 SHOP",
                     )
+                _record_thought(view, "shop:reroll", thought)
                 new_view = await _call_and_view(rpc, "reroll")
                 return _state_response(new_view)
 
@@ -591,6 +643,7 @@ def create_server(
                             label="card_indices",
                         )
                         params["targets"] = targets
+                    _record_thought(view, "shop:use", thought)
                     new_view = await _call_and_view(rpc, "pack", params)
                     return _state_response(new_view)
 
@@ -613,6 +666,7 @@ def create_server(
                             len(view.hand),
                             label="card_indices",
                         )
+                    _record_thought(view, "shop:use", thought)
                     new_view = await _call_and_view(rpc, "use", params)
                     return _state_response(new_view)
 
@@ -625,17 +679,19 @@ def create_server(
                 _reject_target_index(target_index, action="next_round")
                 _reject_card_indices(card_indices, action="next_round")
                 if view.state == "SHOP":
-                    new_view = await _call_and_view(rpc, "next_round")
+                    method, params = "next_round", None
                 elif view.state == "ROUND_EVAL":
-                    new_view = await _call_and_view(rpc, "cash_out")
+                    method, params = "cash_out", None
                 elif view.state == "SMODS_BOOSTER_OPENED":
-                    new_view = await _call_and_view(rpc, "pack", {"skip": True})
+                    method, params = "pack", {"skip": True}
                 else:
                     raise ActionError(
                         "INVALID_STATE",
                         f"当前状态 {view.state} 不能推进：next_round 需要 SHOP、"
                         "ROUND_EVAL 或 SMODS_BOOSTER_OPENED",
                     )
+                _record_thought(view, "shop:next_round", thought)
+                new_view = await _call_and_view(rpc, method, params)
                 return _state_response(new_view)
 
             raise ActionError(
@@ -693,6 +749,7 @@ def create_server(
         stake: str = "WHITE",
         seed: str | None = None,
         force: bool = False,
+        thought: ThoughtText = "",
     ) -> dict[str, Any]:
         try:
             # 参数校验必须先于读取 gamestate 和发送任何写 RPC。
@@ -724,12 +781,7 @@ def create_server(
                 params["seed"] = seed
 
             _, view = await _fetch_state(rpc)
-            if view.state == "MENU":
-                pass
-            elif view.state == "GAME_OVER" or force:
-                await _call_and_view(rpc, "menu")
-                await _wait_for_stable_menu(rpc)
-            else:
+            if view.state not in {"MENU", "GAME_OVER"} and not force:
                 raise ActionError(
                     "INVALID_STATE",
                     f"当前状态 {view.state} 不能开新局；只有 MENU 或 GAME_OVER "
@@ -739,6 +791,12 @@ def create_server(
                         "请传 force=True，或先手动退出到主菜单。"
                     ),
                 )
+            _record_thought(view, "start_run", thought)
+            if view.state == "GAME_OVER" or (
+                force and view.state != "MENU"
+            ):
+                await _call_and_view(rpc, "menu")
+                await _wait_for_stable_menu(rpc)
             try:
                 new_view = await _call_and_view(rpc, "start", params)
             except BalatroRPCError as exc:
