@@ -1,6 +1,6 @@
 # BalatroBot MCP Server
 
-`balatrobot-mcp` 是一个本地 **stdio MCP Server**：把 [BalatroBot](https://github.com/coder/balatrobot) 的 JSON-RPC 2.0 HTTP API 封装成 9 个 MCP 工具，供 DSH 或其他 MCP 客户端调用。没有启动 Balatro 时，也可以打开 `MOCK_MODE`，用内置的离线状态机验证完整工具链路。
+`balatrobot-mcp` 是一个本地 **stdio MCP Server**：把 [BalatroBot](https://github.com/coder/balatrobot) 的 JSON-RPC 2.0 HTTP API 封装成 10 个 MCP 工具，供 DSH 或其他 MCP 客户端调用。没有启动 Balatro 时，也可以打开 `MOCK_MODE`，用内置的离线状态机验证完整工具链路。
 
 - MCP Server 本身使用 **stdio**，不监听网络端口。
 - 真实模式默认连接 BalatroBot Mod 的 **`http://127.0.0.1:12346/`**；这个 HTTP 端点由 BalatroBot 提供，不由本项目的 MCP Server 提供。
@@ -22,7 +22,7 @@ balatro_mcp.py ── RPCBackend.call(method, params) ──┬─ MOCK_MODE 开
 
 | 文件 | 职责 |
 | --- | --- |
-| `balatro_mcp.py` | `FastMCP` 服务与 9 个工具；`main()` 以 stdio 启动。多数写工具先读取最新 `gamestate`，再在本地校验阶段、索引、排列或卡包选项；`start_run` 先校验 `deck`/`stake`/`seed`/`force`，再读取最新状态，并支持 `force=True` 主动弃局重开。所有业务错误、RPC 错误和笔记错误都会转成统一的结果信封。 |
+| `balatro_mcp.py` | `FastMCP` 服务与 10 个工具；`main()` 以 stdio 启动。多数写工具先读取最新 `gamestate`，再在本地校验阶段、索引、排列或卡包选项；`start_run` 先校验 `deck`/`stake`/`seed`/`force`，再读取最新状态，并支持 `force=True` 主动弃局重开。所有业务错误、RPC 错误和笔记错误都会转成统一的结果信封。 |
 | `balatro_rpc.py` | 基于 `httpx` 的异步 JSON-RPC 2.0 客户端 `BalatroRPC`；负责超时、读操作重试、连接前写重试、错误分类，以及 `health()` / `gamestate()`。`create_rpc()` 根据 `MOCK_MODE` 选择真实客户端或 `MockRPC`。 |
 | `mock_rpc.py` | 离线 `MockRPC`：用与真实后端相同的 `call(method, params)` 接口模拟选盲注、出牌、弃牌、结算、商店、优惠券、重掷、开包、消耗牌和 Boss 限制等流程。用于联调和自动化测试，不是完整的 Balatro 规则引擎。 |
 | `models.py` | 宽松兼容 BalatroBot 返回的原始 `gamestate`（`RawGameState` 等），并投影成供决策使用的精简 `StateView`；提供 `shop_offers()` 统一商店候选列表与索引。 |
@@ -30,7 +30,7 @@ balatro_mcp.py ── RPCBackend.call(method, params) ──┬─ MOCK_MODE 开
 | `tests/` | `pytest` 自动化测试（模型、笔记、RPC 客户端、MCP 工具与 stdio 冒烟）。 |
 | `pyproject.toml` | 项目元数据、依赖和 pytest 配置。 |
 
-服务的工具名固定为：`get_state`、`select_blind`、`play_cards`、`discard_cards`、`reorder_jokers`、`shop_action`、`save_run_note`、`read_run_notes`、`start_run`。
+服务的工具名固定为：`get_state`、`select_blind`、`play_cards`、`discard_cards`、`reorder_jokers`、`reorder_hand`、`shop_action`、`save_run_note`、`read_run_notes`、`start_run`。
 
 ## 2. 前置环境检查
 
@@ -148,11 +148,11 @@ $env:BALATROBOT_URL = "http://127.0.0.1:12346"  # 可选，默认即此值
 .\.venv\Scripts\python.exe -m pytest -v
 ```
 
-当前基线为 **126 个测试全部通过**：`tests/test_models.py`（15）、`tests/test_run_notes.py`（12）、`tests/test_rpc_client.py`（21）、`tests/test_mcp_tools.py`（78）。测试用 `tmp_path` 隔离 `BALATRO_MEMORY_PATH`；若根目录已有真实对局的 `memory.json`，测试会断言其前后字节不变，不会新建、修改或删除该文件。
+当前基线为 **141 个测试全部通过**：`tests/test_models.py`（15）、`tests/test_run_notes.py`（12）、`tests/test_rpc_client.py`（21）、`tests/test_mcp_tools.py`（93）。测试用 `tmp_path` 隔离 `BALATRO_MEMORY_PATH`；若根目录已有真实对局的 `memory.json`，测试会断言其前后字节不变，不会新建、修改或删除该文件。
 
 **Windows / 沙箱注意：** `tests/test_mcp_tools.py` 中的 stdio 冒烟测试会用 `PythonStdioTransport` 实际拉起一个 Python 子进程并建立 stdio 管道。在 DSH 等受限沙箱中运行时，需要允许创建子进程/管道的权限（本仓库验收时以 `danger-full-access` 运行全量测试）；否则该用例可能因 `WinError 5`（拒绝访问）失败。普通 Windows 终端不受此限制。
 
-## 5. 9 个 MCP 工具速查
+## 5. 10 个 MCP 工具速查
 
 ### 5.1 通用约定与返回格式
 
@@ -200,6 +200,7 @@ $env:BALATROBOT_URL = "http://127.0.0.1:12346"  # 可选，默认即此值
 | `play_cards(indices)` | `indices`: `list[int]`，当前手牌的 1–5 张 | 仅 `SELECTING_HAND`；不能为空、重复或越界。→RPC `play {"cards": indices}`；返回新状态（可能仍是 `SELECTING_HAND`，或进入 `ROUND_EVAL` / `GAME_OVER`）。 |
 | `discard_cards(indices)` | `indices`: `list[int]`，当前手牌的 1–5 张 | 仅 `SELECTING_HAND`，且 `discards_left > 0`；→RPC `discard {"cards": indices}`，返回补牌后的新状态。 |
 | `reorder_jokers(order)` | `order`: `list[int]`，完整排列 | 允许 `SELECTING_HAND`、`SHOP`、`SMODS_BOOSTER_OPENED`；没有小丑牌时返回 `NOT_ALLOWED`。`order` 必须恰为 `0..len(jokers)-1` 的完整排列，表示新顺序对应的旧索引，例如 `[1, 0]` 交换前两张。→RPC `rearrange {"jokers": order}`。 |
+| `reorder_hand(order)` | `order`: `list[int]`，完整排列 | 仅允许 `SELECTING_HAND`、`SMODS_BOOSTER_OPENED`；其他阶段返回 `INVALID_STATE`，没有手牌时返回 `NOT_ALLOWED`。`order` 必须恰为 `0..len(hand)-1` 的完整排列，表示新位置对应的旧 0-based 索引（例如 `[1, 0]` 交换前两张）；非法排列返回 `BAD_REQUEST` 且不发写 RPC。→RPC `rearrange {"hand": order}`。 |
 | `shop_action(action, target_index=None, card_indices=None)` | `action`: `"buy"` / `"sell"` / `"reroll"` / `"use"` / `"next_round"`；其余两个参数的索引规则见 5.4 | 商店交易、消耗牌/开包选项与牌局推进；各 action 的阶段、索引和 RPC 映射见下方。 |
 | `save_run_note(note)` | `note`: `str` | 去掉首尾空白后必须非空且 ≤ 4000 字符；追加一条 `{"created_at": "<UTC ISO8601 Z>", "note": "..."}` 到 `memory.json`。成功：`{"ok": true, "count": N, "note": {"created_at": "...", "note": "..."}}`。 |
 | `read_run_notes()` | 无 | 读取全部笔记。文件不存在时成功返回 `{"ok": true, "count": 0, "notes": []}`；文件损坏返回 `ok: false`、`code: "MEMORY_CORRUPT"`，且不会覆盖原文件。成功：`{"ok": true, "count": N, "notes": [...]}`。 |

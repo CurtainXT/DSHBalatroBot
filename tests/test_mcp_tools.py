@@ -25,6 +25,7 @@ EXPECTED_TOOL_NAMES = {
     "play_cards",
     "discard_cards",
     "reorder_jokers",
+    "reorder_hand",
     "shop_action",
     "save_run_note",
     "read_run_notes",
@@ -635,6 +636,154 @@ def test_reorder_jokers_valid_and_zero_joker_guard() -> None:
     asyncio.run(scenario())
 
 
+def test_reorder_hand_valid_in_selecting_hand() -> None:
+    async def scenario() -> None:
+        backend = RecordingBackend()
+        server = create_server(backend)
+        async with Client(server) as client:
+            backend.clear()
+            state = await _ok_state(
+                client,
+                "reorder_hand",
+                {"order": [1, 0, 2, 3, 4, 5, 6, 7]},
+            )
+            assert state["state"] == "SELECTING_HAND"
+            assert [card["key"] for card in state["hand"]] == [
+                "S_K",
+                "S_A",
+                "S_Q",
+                "S_J",
+                "S_T",
+                "H_2",
+                "D_3",
+                "C_4",
+            ]
+            assert backend.calls == [
+                ("gamestate", None),
+                ("rearrange", {"hand": [1, 0, 2, 3, 4, 5, 6, 7]}),
+            ]
+
+    asyncio.run(scenario())
+
+
+def test_reorder_hand_valid_in_booster_opened_phase() -> None:
+    async def scenario() -> None:
+        backend = RecordingBackend()
+        server = create_server(backend)
+        async with Client(server) as client:
+            state = await _ok_state(
+                client, "play_cards", {"indices": [0, 1, 2, 3, 4]}
+            )
+            assert state["state"] == "ROUND_EVAL"
+            state = await _ok_state(
+                client, "shop_action", {"action": "next_round"}
+            )
+            assert state["state"] == "SHOP"
+            state = await _ok_state(
+                client,
+                "shop_action",
+                {"action": "buy", "target_index": 4},
+            )
+            assert state["state"] == "SMODS_BOOSTER_OPENED"
+            assert len(state["hand"]) == 5
+            before_keys = [card["key"] for card in state["hand"]]
+
+            backend.clear()
+            order = [4, 3, 2, 1, 0]
+            state = await _ok_state(
+                client, "reorder_hand", {"order": order}
+            )
+            assert state["state"] == "SMODS_BOOSTER_OPENED"
+            assert [card["key"] for card in state["hand"]] == list(
+                reversed(before_keys)
+            )
+            assert backend.calls == [
+                ("gamestate", None),
+                ("rearrange", {"hand": order}),
+            ]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "phase",
+    ["BLIND_SELECT", "ROUND_EVAL", "SHOP", "MENU", "GAME_OVER"],
+)
+def test_reorder_hand_rejected_outside_allowed_phases(phase: str) -> None:
+    async def scenario() -> None:
+        backend = RecordingBackend()
+        backend.inner.phase = phase
+        server = create_server(backend)
+        async with Client(server) as client:
+            error = await _assert_blocked(
+                client,
+                backend,
+                "reorder_hand",
+                {"order": [0]},
+                expected_code="INVALID_STATE",
+                message_part="不能重排手牌",
+            )
+            assert "SELECTING_HAND" in error["message"]
+            assert "SMODS_BOOSTER_OPENED" in error["message"]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "order",
+    [
+        pytest.param([], id="empty-order"),
+        pytest.param([0], id="stale-order"),
+    ],
+)
+def test_reorder_hand_without_cards_is_not_allowed(order: list[int]) -> None:
+    async def scenario() -> None:
+        backend = RecordingBackend()
+        backend.inner.hand.clear()
+        server = create_server(backend)
+        async with Client(server) as client:
+            await _assert_blocked(
+                client,
+                backend,
+                "reorder_hand",
+                {"order": order},
+                expected_code="NOT_ALLOWED",
+                message_part="当前没有手牌可重排",
+            )
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "order",
+    [
+        pytest.param([0, 1, 2, 3, 4, 5, 6], id="too-short"),
+        pytest.param([0, 0, 2, 3, 4, 5, 6, 7], id="duplicate"),
+        pytest.param([0, 1, 2, 3, 4, 5, 6, 8], id="out-of-range"),
+        pytest.param([0, 1, 2, 3, 4, 5, 6, 7, 8], id="too-long"),
+        pytest.param([-1, 1, 2, 3, 4, 5, 6, 7], id="negative"),
+    ],
+)
+def test_invalid_hand_permutation_is_rejected_without_writes(
+    order: list[int],
+) -> None:
+    async def scenario() -> None:
+        backend = RecordingBackend()
+        server = create_server(backend)
+        async with Client(server) as client:
+            error = await _assert_blocked(
+                client,
+                backend,
+                "reorder_hand",
+                {"order": order},
+                expected_code="BAD_REQUEST",
+                message_part="order",
+            )
+            assert "手牌" in f"{error['message']} {error.get('hint', '')}"
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize(
     "indices",
     [
@@ -705,6 +854,11 @@ def test_invalid_joker_permutation_is_rejected_without_writes(
             "shop_action", {"action": "buy", "target_index": "0"}, id="string-target"
         ),
         pytest.param("reorder_jokers", {"order": [0, "1"]}, id="string-order"),
+        pytest.param(
+            "reorder_hand",
+            {"order": [0, "1", 2, 3, 4, 5, 6, 7]},
+            id="hand-order-string",
+        ),
         pytest.param("start_run", {"seed": 123}, id="start-seed-int"),
         pytest.param("start_run", {"deck": 1}, id="start-deck-int"),
         pytest.param("start_run", {"force": "yes"}, id="start-force-str"),
@@ -1370,7 +1524,7 @@ def test_stdio_subprocess_lists_all_tools_and_calls_get_state(
             tools = await client.list_tools()
             tool_names = {tool.name for tool in tools}
             assert tool_names == EXPECTED_TOOL_NAMES
-            assert len(tools) == 9
+            assert len(tools) == 10
 
             start_run_tool = next(tool for tool in tools if tool.name == "start_run")
             start_run_schema = start_run_tool.input_schema
@@ -1390,6 +1544,26 @@ def test_stdio_subprocess_lists_all_tools_and_calls_get_state(
             assert state["joker_limit"] == 5
             assert state["consumable_limit"] == 2
             assert len(state["hand"]) == 8
+
+            reordered = await client.call_tool(
+                "reorder_hand",
+                {"order": [7, 6, 5, 4, 3, 2, 1, 0]},
+            )
+            reordered_payload = reordered.structured_content
+            assert isinstance(reordered_payload, dict)
+            assert reordered_payload.get("ok") is True
+            reordered_state = reordered_payload["state"]
+            assert reordered_state["state"] == "SELECTING_HAND"
+            assert [card["key"] for card in reordered_state["hand"]] == [
+                "C_4",
+                "D_3",
+                "H_2",
+                "S_T",
+                "S_J",
+                "S_Q",
+                "S_K",
+                "S_A",
+            ]
 
     asyncio.run(scenario())
 

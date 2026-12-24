@@ -297,16 +297,20 @@ def _validate_hand_selection(
     return normalized
 
 
-def _validate_order(order: Sequence[int], joker_count: int) -> list[int]:
+def _validate_order(
+    order: Sequence[int],
+    item_count: int,
+    item_name: str = "小丑牌",
+) -> list[int]:
     if isinstance(order, (str, bytes)) or not isinstance(order, Sequence):
         raise ActionError("BAD_REQUEST", "order 必须是整数列表")
-    if len(order) != joker_count:
+    if len(order) != item_count:
         raise ActionError(
             "BAD_REQUEST",
-            f"order 长度必须等于小丑牌数量 {joker_count}，收到 {len(order)}",
-            hint=f"order 必须是 0..{joker_count - 1} 的完整排列"
-            if joker_count
-            else "当前没有小丑牌，order 必须为空列表 []",
+            f"order 长度必须等于{item_name}数量 {item_count}，收到 {len(order)}",
+            hint=f"order 必须是 0..{item_count - 1} 的完整排列"
+            if item_count
+            else f"当前没有{item_name}，order 必须为空列表 []",
         )
     normalized: list[int] = []
     seen: set[int] = set()
@@ -317,14 +321,14 @@ def _validate_order(order: Sequence[int], joker_count: int) -> list[int]:
             )
         normalized.append(value)
         seen.add(value)
-    expected = set(range(joker_count))
+    expected = set(range(item_count))
     if seen != expected or len(seen) != len(order):
         raise ActionError(
             "BAD_REQUEST",
-            f"order 必须是 0..{joker_count - 1} 的完整排列，收到 {normalized}",
+            f"order 必须是 0..{item_count - 1} 的完整排列，收到 {normalized}",
             hint=(
-                "顺序表示新位置对应的旧索引：例如 [1, 0] 表示交换前两张小丑牌；"
-                "不能重复、遗漏或越界。"
+                "顺序表示新位置对应的旧索引：例如 [1, 0] 表示交换前两张"
+                f"{item_name}；不能重复、遗漏或越界。"
             ),
         )
     return normalized
@@ -335,7 +339,7 @@ def create_server(
     *,
     notes_path: str | os.PathLike[str] | None = None,
 ) -> FastMCP:
-    """组装并返回注册了 9 个工具的 FastMCP Server。"""
+    """组装并返回注册了 10 个工具的 FastMCP Server。"""
 
     rpc = backend if backend is not None else create_rpc()
     server = FastMCP(
@@ -344,6 +348,8 @@ def create_server(
             "Balatro 对局控制。先用 get_state 读取精简状态；所有列表索引均为 "
             "0-based。写操作会再次读取最新状态校验阶段/索引，成功后返回新状态。"
             "需要目标手牌的消耗牌或开包选项使用 shop_action 的 card_indices。"
+            "重排手牌顺序用 reorder_hand（仅 SELECTING_HAND 或 "
+            "SMODS_BOOSTER_OPENED，order 为完整排列）。"
             "默认仅在 MENU 或 GAME_OVER 时可用 start_run 开新局；"
             "对局进行中传 force=True 才会主动弃局重开。"
         ),
@@ -472,6 +478,33 @@ def create_server(
             return _state_response(new_view)
         except Exception as exc:  # noqa: BLE001
             return _handle_exception(exc, operation="reorder_jokers")
+
+    @server.tool(
+        name="reorder_hand",
+        description=(
+            "重排手牌顺序（会影响计分与塔罗牌目标）。order 是新排列对应的旧 "
+            "0-based 索引，必须恰为 0..len(hand)-1 的完整排列，例如 [1,0] 表示"
+            "交换前两张；仅可在 SELECTING_HAND 或开卡包阶段使用。"
+        ),
+    )
+    async def reorder_hand(order: list[int]) -> dict[str, Any]:
+        try:
+            _, view = await _fetch_state(rpc)
+            if view.state not in {"SELECTING_HAND", "SMODS_BOOSTER_OPENED"}:
+                raise ActionError(
+                    "INVALID_STATE",
+                    f"当前状态 {view.state} 不能重排手牌，需要 "
+                    "SELECTING_HAND 或 SMODS_BOOSTER_OPENED",
+                )
+            if len(view.hand) == 0:
+                raise ActionError("NOT_ALLOWED", "当前没有手牌可重排")
+            normalized = _validate_order(order, len(view.hand), "手牌")
+            new_view = await _call_and_view(
+                rpc, "rearrange", {"hand": normalized}
+            )
+            return _state_response(new_view)
+        except Exception as exc:  # noqa: BLE001
+            return _handle_exception(exc, operation="reorder_hand")
 
     @server.tool(
         name="shop_action",
