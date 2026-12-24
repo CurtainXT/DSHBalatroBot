@@ -24,6 +24,7 @@ dev = [
 py-modules = [
     "balatro_mcp",
     "balatro_rpc",
+    "hand_eval",
     "joker_data",
     "models",
     "mock_rpc",

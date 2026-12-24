@@ -387,7 +387,8 @@ def test_alerts_include_boss_name_and_effect_when_boss_is_approaching() -> None:
     assert selecting_boss.alerts is not None
     assert len(selecting_boss.alerts) == 1
     assert "The Hook" in selecting_boss.alerts[0]
-    assert "Discards 2 random cards per hand played" in selecting_boss.alerts[0]
+    assert selecting_boss.alerts[0].startswith("Boss 限制: The Hook")
+    assert "随机弃掉 2 张手牌" in selecting_boss.alerts[0]
 
     choosing_boss = _view(
         state="BLIND_SELECT",

@@ -26,7 +26,8 @@ balatro_mcp.py ── RPCBackend.call(method, params) ──┬─ MOCK_MODE 开
 | `balatro_mcp.py` | `FastMCP` 服务与 10 个工具；`main()` 仅以 stdio 启动，首次成功读取并解析 `gamestate` 后才尝试自动拉起实时思考悬浮窗，单纯启动 MCP/DSH 不会弹窗。多数写工具先读取最新 `gamestate`，再在本地校验阶段、索引、排列或卡包选项；7 个动作工具在本地校验通过后、发送写 RPC 前记录 `thought`。`start_run` 先校验 `deck`/`stake`/`seed`/`force`，再读取最新状态，并支持 `force=True` 主动弃局重开。所有业务错误、RPC 错误和笔记错误都会转成统一的结果信封。 |
 | `balatro_rpc.py` | 基于 `httpx` 的异步 JSON-RPC 2.0 客户端 `BalatroRPC`；负责超时、读操作重试、连接前写重试、错误分类，以及 `health()` / `gamestate()`。`create_rpc()` 根据 `MOCK_MODE` 选择真实客户端或 `MockRPC`。 |
 | `mock_rpc.py` | 离线 `MockRPC`：用与真实后端相同的 `call(method, params)` 接口模拟选盲注、出牌、弃牌、结算、商店、优惠券、重掷、开包、消耗牌和 Boss 限制等流程。用于联调和自动化测试，不是完整的 Balatro 规则引擎。 |
-| `models.py` | 宽松兼容 BalatroBot 返回的原始 `gamestate`（`RawGameState` 等），并投影成供决策使用的精简 `StateView`；提供 `shop_offers()` 统一商店候选列表与索引，并结合 `joker_data.py` 输出小丑稀有度与 `alerts` 提醒。 |
+| `models.py` | 宽松兼容 BalatroBot 返回的原始 `gamestate`（`RawGameState` 等），并投影成供决策使用的精简 `StateView`；接入 `hand_eval.py` 输出 `best_plays` 与 `deck_summary`，提供 `shop_offers()` 统一商店候选列表与索引，并结合 `joker_data.py` 输出小丑稀有度与经过升级的 `alerts` 战术提醒。 |
+| `hand_eval.py` | 本地扑克牌型识别与保守估分模块：识别全部标准牌型及 Wild / Stone / Debuff 兼容规则，按 1 级底分、计分牌增强与版本、红蜡封重触发、留手 Steel 和已持有小丑的静态分类估算分数；`best_plays()` 输出最多 4 个候选，`build_deck_summary()` 从剩余牌堆明细生成紧凑透视。 |
 | `joker_data.py` | 从本机 `Balatro.exe` 内嵌 `game.lua` 的 `P_CENTERS` 只读解析得到的 150 张小丑静态稀有度字典 `JOKER_RARITIES`（Common / Uncommon / Rare / Legendary），以及 `XMULT_JOKERS`、`PLUS_MULT_JOKERS`、`POSITION_SENSITIVE_JOKERS` 轻量分类集合。 |
 | `run_notes.py` | 跨局笔记持久化：默认写项目根目录的 `memory.json`；追加带 UTC 时间戳的记录，单条笔记最长 4000 字符，使用进程内锁与同目录临时文件原子替换；读到损坏文件只报错、不会覆盖。 |
 | `thought_log.py` | 实时思考日志与悬浮窗自动拉起：`append_thought()` 以线程锁追加 `live_thoughts.jsonl`，写失败只写 stderr；`ensure_overlay_running()` 用命名互斥量判重，优先同目录 `pythonw.exe` 以无窗口后台方式拉起悬浮窗，每个 MCP 进程最多尝试一次。 |
@@ -171,7 +172,7 @@ $env:BALATROBOT_URL = "http://127.0.0.1:12346"  # 可选，默认即此值
 .\.venv\Scripts\python.exe -m pytest -v
 ```
 
-当前基线为 **254 个测试全部通过**：`tests/test_models.py`（16）、`tests/test_jokers.py`（33）、`tests/test_run_notes.py`（12）、`tests/test_rpc_client.py`（21）、`tests/test_thought_log.py`（43）、`tests/test_thought_tts.py`（28）、`tests/test_mcp_tools.py`（101）。测试用 `tmp_path` 隔离 `BALATRO_MEMORY_PATH` 与 `BALATRO_THOUGHT_LOG_PATH`；`test_mcp_tools.py` 还通过 `BALATRO_AUTO_OVERLAY=0` 防止测试触发真实悬浮窗；`test_thought_log.py` 与 `test_thought_tts.py` 通过 `BALATRO_TTS_ENABLED=0` 禁用真实语音，并以替身 mock 掉 `edge_tts`、`httpx` 和 `winmm`，不会联网或真实发声。逐字输出使用 fake TTS 回调与 Qt 离屏事件循环验证，不真实发声；待机演出由虚拟时钟直接推进 `_idle_tick` 验证，不等待真实 3/8/25 秒。悬浮窗测试在 `tests/conftest.py` 中设置 `QT_QPA_PLATFORM=offscreen` 并共享一个 `QApplication`，所有 Qt 用例在离屏后端运行、不访问真实显示桌面。若根目录已有真实对局的 `memory.json`，测试会断言其前后字节不变，不会新建、修改或删除该文件；stdio 子进程测试也断言根目录 `live_thoughts.jsonl` 前后字节不变。
+当前基线为 **299 个测试全部通过**：`tests/test_hand_eval.py`（33）、`tests/test_models.py`（28）、`tests/test_jokers.py`（33）、`tests/test_run_notes.py`（12）、`tests/test_rpc_client.py`（21）、`tests/test_thought_log.py`（43）、`tests/test_thought_tts.py`（28）、`tests/test_mcp_tools.py`（101）。测试用 `tmp_path` 隔离 `BALATRO_MEMORY_PATH` 与 `BALATRO_THOUGHT_LOG_PATH`；`test_mcp_tools.py` 还通过 `BALATRO_AUTO_OVERLAY=0` 防止测试触发真实悬浮窗；`test_thought_log.py` 与 `test_thought_tts.py` 通过 `BALATRO_TTS_ENABLED=0` 禁用真实语音，并以替身 mock 掉 `edge_tts`、`httpx` 和 `winmm`，不会联网或真实发声。逐字输出使用 fake TTS 回调与 Qt 离屏事件循环验证，不真实发声；待机演出由虚拟时钟直接推进 `_idle_tick` 验证，不等待真实 3/8/25 秒。悬浮窗测试在 `tests/conftest.py` 中设置 `QT_QPA_PLATFORM=offscreen` 并共享一个 `QApplication`，所有 Qt 用例在离屏后端运行、不访问真实显示桌面。若根目录已有真实对局的 `memory.json`，测试会断言其前后字节不变，不会新建、修改或删除该文件；stdio 子进程测试也断言根目录 `live_thoughts.jsonl` 前后字节不变。
 
 **Windows / 沙箱注意：** `tests/test_mcp_tools.py` 中的 stdio 冒烟测试会用 `PythonStdioTransport` 实际拉起一个 Python 子进程并建立 stdio 管道。在 DSH 等受限沙箱中运行时，需要允许创建子进程/管道的权限（本仓库验收时以 `danger-full-access` 运行全量测试）；否则该用例可能因 `WinError 5`（拒绝访问）失败。普通 Windows 终端不受此限制。
 
@@ -232,6 +233,8 @@ $env:BALATROBOT_URL = "http://127.0.0.1:12346"  # 可选，默认即此值
 | `state` | 当前阶段，如 `BLIND_SELECT`、`SELECTING_HAND`、`ROUND_EVAL`、`SHOP`、`SMODS_BOOSTER_OPENED`、`GAME_OVER`。 |
 | `round_num`、`ante_num`、`money`、`deck`、`stake`、`won` | 回合号、底注号、金钱、牌组、赌注、是否已获胜。 |
 | `deck_size` | 当前牌堆张数，取自 `raw.cards.count`（BalatroBot 的 `cards` 只统计尚未摸到的牌，不含手牌与弃牌区）；`raw.cards` 不存在时省略。 |
+| `deck_summary` | 仅当 `state` 为 `SELECTING_HAND` / `SHOP` / `SMODS_BOOSTER_OPENED` 且 `raw.cards` 返回牌堆明细时输出：`suits`（`S`/`H`/`C`/`D` 剩余张数）、`wild`、`aces`、`faces`（J/Q/K 总数）、`rank_counts`（数量最多的前 3 个点数）及仅在非零时出现的 `special`（如 `glass`、`steel`、`red_seal`）。`raw.cards.cards` 为空/缺失时优雅省略，`deck_size` 仍按 `raw.cards.count` 输出。 |
+| `best_plays` | 仅 `SELECTING_HAND` 输出，最多 4 个精简候选：`{"indices":[...], "hand":"Flush", "est":1420, "clears":true}`，必要时附极短 `note`（如使用玻璃牌，或 The Psychic 下不足 5 张时 `est: 0`）。`est` 是保守估算分，不是精确承诺；排序优先能一击过关且消耗玻璃/高价值牌更少，其次按估算分降序并按牌型去重。 |
 | `current_blind`、`blind_target` | 当前/正在选择的盲注（`small` / `big` / `boss`）及其目标分；`ROUND_EVAL` 时指向刚击败的盲注。 |
 | `current_score`、`hands_left`、`discards_left`、`reroll_cost` | 当前盲注已得分、剩余出牌/弃牌次数、当前重掷费用。 |
 | `joker_limit`、`consumable_limit` | 小丑牌与消耗牌的槽位上限，用来判断还能否购买。 |
@@ -239,7 +242,7 @@ $env:BALATROBOT_URL = "http://127.0.0.1:12346"  # 可选，默认即此值
 | `shop` | 统一商店候选列表：**卡牌 → 优惠券 → 卡包**，每项带 `kind`（`card` / `voucher` / `pack`）、`price`、`key`、名称等；只用于 `buy` 的 `target_index`。 |
 | `blinds` | 始终包含 `small` / `big` / `boss` 三个键；每项有 `name`、`status`、`score`、`effect`、`tag_name`、`tag_effect`。Boss 的名称与效果描述在这里。 |
 | `hand_levels` | 已升级牌型（等级 > 1）的等级；未列出的牌型为 1 级。 |
-| `alerts` | 可选的单行提醒列表；没有提醒时省略。命中以下条件时给出：小丑站位（`+Mult` 在左、`×Mult` 在右；Blueprint 别放最右；Ceremonial Dagger 右侧不留小丑）、持有或商店出现棒球卡时的当前罕见小丑数量、进入 Boss 盲注前的名称与效果、SHOP 且 `money > 45` 的资金提醒。行动前优先处理。 |
+| `alerts` | 可选的单行提醒列表；没有提醒时省略。保留小丑站位（`+Mult` 在左、`×Mult` 在右；Blueprint 别放最右；Ceremonial Dagger 右侧不留小丑）、持有或商店出现棒球卡时的当前罕见小丑数量、进入 Boss 盲注前的名称与效果、SHOP 且 `money > 45` 的资金提醒。新增：`SELECTING_HAND` 遇 Boss 时把当前 Boss 硬限制置顶（如 The Psychic 必须出 5 张、The Eye 不能重复牌型、The Needle 只剩 1 手、花色/人头牌削弱等；`BLIND_SELECT` 才保留旧的 Boss 预告）；`SHOP` 且 `ante_num <= 6`、`money < 25` 的满额利息纪律提醒；`SHOP` 且 `ante_num >= 4` 且没有已知 `×Mult` 小丑时的乘区短板预警；持有 Hanging Chad / Photograph 等首张重触发小丑且手牌有玻璃牌、版本牌或红蜡封/人头牌时提示用 `reorder_hand`。行动前优先处理。 |
 
 手牌项包含 `i`、`key`、`rank`、`suit`、`enhancement`、`edition`、`seal`、`debuff` 等；小丑牌/消耗牌包含 `i`、`key`、`name`、`effect`、`sell` 等。小丑牌项目还会输出 `rarity`（`Common` / `Uncommon` / `Rare` / `Legendary`，来自 `joker_data.JOKER_RARITIES`）；普通扑克牌、消耗牌、优惠券等非小丑牌不输出 `rarity`。
 

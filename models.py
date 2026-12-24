@@ -17,6 +17,15 @@ from joker_data import (
     XMULT_JOKERS,
     JokerRarity,
 )
+from hand_eval import (
+    best_plays as compute_best_plays,
+    build_deck_summary,
+    is_psychic_boss,
+    normalize_edition,
+    normalize_enhancement,
+    normalize_rank,
+    normalize_seal,
+)
 
 
 def _text(value: str | None) -> str | None:
@@ -288,22 +297,95 @@ class BlindView(BaseModel):
     tag_effect: str | None = None
 
 
+class BestPlayView(BaseModel):
+    """一个候选出牌组合；est 是保守估算分数，不是游戏实际结算保证。"""
+
+    indices: list[int]
+    hand: str
+    est: int
+    clears: bool
+    note: str | None = None
+
+
+class DeckSummaryView(BaseModel):
+    """剩余牌堆的极短摘要；只统计 raw.cards.cards 的明细。"""
+
+    suits: dict[str, int]
+    wild: int = 0
+    faces: int = 0
+    aces: int = 0
+    top_ranks: dict[str, int] = Field(default_factory=dict)
+    special: dict[str, int] | None = None
+
+
 _POSITION_ALERT_STATES = frozenset(
     {"SELECTING_HAND", "SHOP", "SMODS_BOOSTER_OPENED"}
 )
+_FIRST_TRIGGER_JOKERS = frozenset({"j_hanging_chad", "j_photograph"})
+_BOSS_LIMIT_HINTS: dict[str, str] = {
+    "the psychic": "必须出满 5 张牌（少于 5 张得 0 分）",
+    "the eye": "本回合不能重复使用同一种牌型",
+    "the mouth": "本回合只能使用同一种牌型",
+    "the needle": "只剩 1 手牌，必须一手过关",
+    "the water": "弃牌次数为 0，不能弃牌",
+    "the club": "所有梅花牌被削弱",
+    "the goad": "所有黑桃牌被削弱",
+    "the window": "所有方块牌被削弱",
+    "the head": "所有红桃牌被削弱",
+    "the plant": "所有人头牌被削弱",
+    "the arm": "打出的牌型等级 -1",
+    "the pillar": "本底注此前打出过的牌被削弱",
+    "the flint": "基础筹码与倍率减半",
+    "the manacle": "手牌上限 -1",
+    "the house": "首手牌全部背面抽出，无法预知牌面",
+    "the fish": "每次出牌后补抽的牌背面朝上",
+    "the wheel": "抽到的牌约 1/7 背面朝上",
+    "the tooth": "每打出一张牌失去 $1",
+    "the mark": "所有人头牌背面朝上抽出",
+    "the hook": "每次出牌随机弃掉 2 张手牌",
+    "the ox": "打出最常用的牌型后金钱归零",
+    "the wall": "目标分极高，需要更强爆发",
+    "the violet vessel": "目标分极高，需要更强爆发",
+    "the verdant leaf": "所有牌被削弱，卖出一张小丑后解除",
+    "the crimson heart": "每次出牌随机禁用一张小丑",
+}
+
+
+def _boss_limit_alert(boss: BlindView) -> str:
+    name = " ".join((boss.name or "").split())
+    effect = " ".join((boss.effect or "").split())
+    hint = _BOSS_LIMIT_HINTS.get(name.lower())
+    if hint is None and is_psychic_boss(name):
+        hint = _BOSS_LIMIT_HINTS["the psychic"]
+    detail = hint or effect
+    if name and detail:
+        return f"Boss 限制: {name} — {detail}"
+    if name:
+        return f"Boss 限制: {name}"
+    if detail:
+        return f"Boss 限制: {detail}"
+    return "Boss 限制: 当前为 Boss 盲注，出牌前先确认其效果"
 
 
 def _build_alerts(
     *,
     state_name: str,
+    ante_num: int,
     money: int,
     current_blind: str | None,
+    hand: list[CardView],
     jokers: list[CardView],
     shop: list[ShopOfferView],
     blinds: dict[str, BlindView],
 ) -> list[str]:
     """生成一行动作提醒；没有命中项时调用方会把空列表转为 None。"""
     alerts: list[str] = []
+
+    # 0) 已进入 Boss 回合：先把当前 Boss 的核心硬限制顶到第一条。
+    if state_name == "SELECTING_HAND" and current_blind == "boss":
+        boss = blinds.get("boss")
+        if boss is not None:
+            alerts.append(_boss_limit_alert(boss))
 
     # 1) 小丑站位（与 +Mult / xMult 计分顺序相关，仅提示、不阻止动作）。
     if state_name in _POSITION_ALERT_STATES and len(jokers) >= 2:
@@ -343,7 +425,7 @@ def _build_alerts(
         alerts.append(f"棒球卡: 当前罕见小丑: {uncommon_count} 张")
 
     # 3) 进入 Boss 盲注前把名称与效果压成一条。
-    if state_name in {"BLIND_SELECT", "SELECTING_HAND"} and current_blind == "boss":
+    if state_name == "BLIND_SELECT" and current_blind == "boss":
         boss = blinds.get("boss")
         if boss is not None:
             name = " ".join((boss.name or "").split())
@@ -355,6 +437,45 @@ def _build_alerts(
     # 4) 防憋钱：只在 SHOP 且严格大于 $45 时提示。
     if state_name == "SHOP" and money > 45:
         alerts.append(f"资金充裕（${money}）: 优先补齐战力或升级牌型，避免憋钱")
+
+    # 5) 经济纪律：前中期未到 $25 利息线时别盲目重掷。
+    if state_name == "SHOP" and ante_num <= 6 and money < 25:
+        alerts.append(
+            f"经济纪律: 未达 $25 满额利息线，非刚需过渡牌勿轻易重掷（当前 ${money}）"
+        )
+
+    # 6) 中后期缺少 xMult 乘区。
+    if (
+        state_name == "SHOP"
+        and ante_num >= 4
+        and not any((joker.key or "") in XMULT_JOKERS for joker in jokers)
+    ):
+        alerts.append(
+            "乘区预警: 已到中后期且缺少 ×Mult 乘区，商店优先补乘倍小丑或玻璃/钢铁牌"
+        )
+
+    # 7) 依赖首张计分牌收益的小丑 + 高收益牌在手里时，提醒先调整手牌顺序。
+    if state_name == "SELECTING_HAND" and any(
+        (joker.key or "") in _FIRST_TRIGGER_JOKERS for joker in jokers
+    ):
+        has_priority_card = False
+        for card in hand:
+            enhancement = normalize_enhancement(card.enhancement)
+            edition = normalize_edition(card.edition)
+            seal = normalize_seal(card.seal)
+            rank = normalize_rank(card.rank)
+            if (
+                enhancement == "GLASS"
+                or edition in {"POLYCHROME", "HOLO", "FOIL"}
+                or seal == "RED"
+                or rank in {"J", "Q", "K"}
+            ):
+                has_priority_card = True
+                break
+        if has_priority_card:
+            alerts.append(
+                "手牌站位: 持有首张计分牌收益小丑（Hanging Chad/Photograph），可用 reorder_hand 把最核心高收益牌放到最左"
+            )
 
     return alerts
 
@@ -452,6 +573,10 @@ class StateView(BaseModel):
         default=None,
         description="当前牌堆张数（raw.cards.count，不含手牌与弃牌区）；无 cards 时省略。",
     )
+    deck_summary: DeckSummaryView | None = Field(
+        default=None,
+        description="SELECTING_HAND/SHOP/SMODS_BOOSTER_OPENED 阶段剩余牌堆的极短摘要；仅有 raw.cards 明细时输出。",
+    )
     won: bool | None = None
     current_blind: Literal["small", "big", "boss"] | None = Field(
         default=None,
@@ -482,6 +607,10 @@ class StateView(BaseModel):
     shop: list[ShopOfferView] = Field(default_factory=list)
     blinds: dict[str, BlindView] = Field(default_factory=dict)
     hand_levels: dict[str, int] = Field(default_factory=dict)
+    best_plays: list[BestPlayView] | None = Field(
+        default=None,
+        description="仅 SELECTING_HAND：前 4 个最有价值的合法候选出牌组合；est 为保守估算分数，不是实际结算保证。",
+    )
     alerts: list[str] | None = Field(
         default=None, description="当前值得优先处理的一行提醒；没有提醒时省略。"
     )
@@ -590,10 +719,51 @@ class StateView(BaseModel):
             _pack_card_view(index, card)
             for index, card in enumerate(pack_cards)
         ]
+
+        best_play_views: list[BestPlayView] | None = None
+        if state_name == "SELECTING_HAND":
+            need: int | float | None = None
+            if blind_target is not None:
+                need = max(0, blind_target - raw.round.chips)
+            boss_name = (
+                blind_views["boss"].name
+                if current_blind == "boss" and "boss" in blind_views
+                else None
+            )
+            evaluations = compute_best_plays(
+                hand_views,
+                hand_levels=hand_levels,
+                jokers=joker_views,
+                need=need,
+                boss_name=boss_name,
+                limit=4,
+            )
+            best_play_views = [
+                BestPlayView(
+                    indices=list(item.indices),
+                    hand=item.hand,
+                    est=item.est,
+                    clears=item.clears,
+                    note=item.note,
+                )
+                for item in evaluations
+            ]
+
+        deck_summary_view: DeckSummaryView | None = None
+        if (
+            state_name in {"SELECTING_HAND", "SHOP", "SMODS_BOOSTER_OPENED"}
+            and raw.cards is not None
+        ):
+            summary = build_deck_summary(raw.cards.cards)
+            if summary is not None:
+                deck_summary_view = DeckSummaryView(**summary)
+
         alerts = _build_alerts(
             state_name=state_name,
+            ante_num=raw.ante_num,
             money=raw.money,
             current_blind=current_blind,
+            hand=hand_views,
             jokers=joker_views,
             shop=shop,
             blinds=blind_views,
@@ -607,6 +777,7 @@ class StateView(BaseModel):
             deck=_text(raw.deck),
             stake=_text(raw.stake),
             deck_size=raw.cards.count if raw.cards is not None else None,
+            deck_summary=deck_summary_view,
             won=True if raw.won else None,
             current_blind=current_blind,  # type: ignore[arg-type]
             blind_target=blind_target,
@@ -631,6 +802,7 @@ class StateView(BaseModel):
             shop=shop,
             blinds=blind_views,
             hand_levels=hand_levels,
+            best_plays=best_play_views,
             alerts=alerts or None,
         )
 

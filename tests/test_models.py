@@ -320,3 +320,292 @@ def test_uppercase_blind_keys_are_ordered_and_backtracked() -> None:
     assert list(view.blinds) == ["small", "big", "boss"]
     assert view.current_blind == "boss"
     assert view.blind_target == 600
+
+
+def _raw_play_card(
+    rank: str | None = "2",
+    suit: str | None = "Spades",
+    *,
+    enhancement: str | None = None,
+    edition: str | None = None,
+    seal: str | None = None,
+    debuff: bool = False,
+) -> dict[str, Any]:
+    return {
+        "id": 0,
+        "key": f"raw_{rank}_{suit}",
+        "set": "DEFAULT",
+        "label": "",
+        "value": {"rank": rank, "suit": suit, "effect": ""},
+        "modifier": {
+            "enhancement": enhancement,
+            "edition": edition,
+            "seal": seal,
+        },
+        "state": {"debuff": debuff},
+        "cost": {},
+    }
+
+
+def _raw_joker(key: str) -> dict[str, Any]:
+    return {
+        "id": 0,
+        "key": key,
+        "set": "JOKER",
+        "label": key,
+        "value": {"effect": ""},
+        "cost": {"sell": 2},
+    }
+
+
+def _selecting_view(
+    hand: list[dict[str, Any]],
+    *,
+    joker_keys: list[str] | None = None,
+    blinds: dict[str, dict[str, Any]] | None = None,
+    ante_num: int = 1,
+    money: int = 10,
+) -> StateView:
+    jokers = [_raw_joker(key) for key in (joker_keys or [])]
+    return StateView.from_raw(
+        {
+            "state": "SELECTING_HAND",
+            "ante_num": ante_num,
+            "money": money,
+            "hand": {
+                "count": len(hand),
+                "limit": 8,
+                "highlighted_limit": 5,
+                "cards": hand,
+            },
+            "jokers": {"count": len(jokers), "limit": 5, "cards": jokers},
+            "blinds": blinds or {},
+        }
+    )
+
+
+def test_state_view_exposes_best_plays_and_compact_deck_summary() -> None:
+    cards = [
+        _raw_play_card("Ace", "Spades"),
+        _raw_play_card("Ace", "Hearts"),
+        _raw_play_card("King", "Clubs"),
+        _raw_play_card("Queen", "Clubs"),
+        _raw_play_card("2", "Diamonds"),
+    ]
+    view = _selecting_view(cards, ante_num=1, money=10)
+    assert view.best_plays is not None
+    assert 1 <= len(view.best_plays) <= 4
+    assert all(1 <= len(play.indices) <= 5 for play in view.best_plays)
+    dumped = view.to_dict()
+    assert "best_plays" in dumped
+    assert set(dumped["best_plays"][0]) <= {"indices", "hand", "est", "clears", "note"}
+
+    raw = RawGameState.model_validate(
+        {
+            "state": "SELECTING_HAND",
+            "cards": {
+                "count": 6,
+                "limit": 0,
+                "cards": [
+                    _raw_play_card(
+                        "Ace",
+                        "Spades",
+                        enhancement="Glass Card",
+                        seal="Red Seal",
+                    ),
+                    _raw_play_card("King", "Hearts", enhancement="Steel Card"),
+                    _raw_play_card("Queen", "Hearts", edition="Polychrome"),
+                    _raw_play_card("7", "Clubs"),
+                    _raw_play_card("7", "Diamonds"),
+                    _raw_play_card(
+                        "4", "Spades", enhancement="Wild Card"
+                    ),
+                ],
+            },
+        }
+    )
+    summary_view = StateView.from_raw(raw)
+    assert summary_view.deck_size == 6
+    assert summary_view.deck_summary is not None
+    summary = summary_view.to_dict()["deck_summary"]
+    # Wild Card 计入 wild 计数，不重复计入原始花色分布。
+    assert summary["suits"] == {"S": 1, "H": 2, "C": 1, "D": 1}
+    assert summary["wild"] == 1
+    assert summary["aces"] == 1
+    assert summary["faces"] == 2
+    assert "special" in summary
+    assert summary["special"]["glass"] == 1
+    assert summary["special"]["red_seal"] == 1
+
+    # 非 SELECTING_HAND 不输出 best_plays；SHOP / 开包阶段与 SELECTING_HAND 都有牌堆摘要。
+    for state_name in ("SHOP", "SMODS_BOOSTER_OPENED"):
+        raw = RawGameState.model_validate(
+            {
+                "state": state_name,
+                "cards": {"count": 1, "limit": 0, "cards": [_raw_play_card("9")]},
+            }
+        )
+        stage_view = StateView.from_raw(raw)
+        assert "best_plays" not in stage_view.to_dict()
+        assert stage_view.deck_summary is not None
+        assert stage_view.deck_summary.suits["S"] == 1
+
+    for state_name in ("BLIND_SELECT", "ROUND_EVAL"):
+        raw = RawGameState.model_validate(
+            {
+                "state": state_name,
+                "cards": {"count": 1, "limit": 0, "cards": [_raw_play_card("9")]},
+            }
+        )
+        stage_view = StateView.from_raw(raw)
+        assert "best_plays" not in stage_view.to_dict()
+        assert "deck_summary" not in stage_view.to_dict()
+
+    # count 仍是牌堆张数，但 raw.cards.cards 没有明细时不生成 deck_summary。
+    empty_detail = StateView.from_raw(
+        RawGameState.model_validate(
+            {"state": "SHOP", "cards": {"count": 44, "limit": 0, "cards": []}}
+        )
+    )
+    assert empty_detail.deck_size == 44
+    assert empty_detail.deck_summary is None
+    assert "deck_summary" not in empty_detail.to_dict()
+    missing_cards = StateView.from_raw(RawGameState(state="SHOP"))
+    assert "deck_size" not in missing_cards.to_dict()
+    assert "deck_summary" not in missing_cards.to_dict()
+
+
+def test_selecting_hand_boss_limit_alert_is_first_and_hides_duplicate_preview() -> None:
+    blinds = {
+        "boss": {
+            "type": "BOSS",
+            "status": "CURRENT",
+            "name": "The Psychic",
+            "effect": "Must play 5 cards",
+            "score": 600,
+        }
+    }
+    view = _selecting_view(
+        [_raw_play_card("King", "Spades")],
+        joker_keys=["j_hanging_chad"],
+        blinds=blinds,
+        ante_num=2,
+        money=10,
+    )
+    alerts = view.alerts or []
+    assert alerts
+    assert alerts[0].startswith("Boss 限制:")
+    assert "The Psychic" in alerts[0]
+    assert "5 张" in alerts[0]
+    assert not any(alert.startswith("Boss 提醒") for alert in alerts)
+    # 其他提醒仍保留在 Boss 限制之后。
+    assert any("reorder_hand" in alert for alert in alerts[1:])
+
+    # 进入 SELECTING_HAND 的 Boss 告警把限制细节置顶。
+    for name, effect, fragment in [
+        ("The Eye", "No repeat hand types this round", "不能重复"),
+        ("The Needle", "Start with 1 hand", "只剩 1 手"),
+        ("The Club", "All Club cards are debuffed", "梅花"),
+        ("The Arm", "Decrease level of played poker hand", "等级 -1"),
+        ("Unknown Boss", "A custom rule for this table", "A custom rule"),
+    ]:
+        blinds["boss"]["name"] = name
+        blinds["boss"]["effect"] = effect
+        current = _selecting_view(
+            [_raw_play_card("2", "Hearts")], blinds=blinds
+        )
+        assert current.alerts is not None
+        assert current.alerts[0].startswith("Boss 限制:")
+        assert fragment in current.alerts[0]
+
+    # BLIND_SELECT 仍保留旧的 Boss 预告格式。
+    preview = StateView.from_raw(
+        {
+            "state": "BLIND_SELECT",
+            "blinds": {
+                "boss": {
+                    "type": "BOSS",
+                    "status": "SELECT",
+                    "name": "The Psychic",
+                    "effect": "Must play 5 cards",
+                    "score": 600,
+                }
+            },
+        }
+    )
+    assert preview.alerts is not None
+    assert any(alert.startswith("Boss 提醒:") for alert in preview.alerts)
+
+
+@pytest.mark.parametrize(
+    ("ante_num", "money", "expected"),
+    [
+        (1, 0, True),
+        (3, 10, True),
+        (6, 24, True),
+        (6, 25, False),
+        (7, 10, False),
+    ],
+)
+def test_shop_economy_discipline_alert(
+    ante_num: int, money: int, expected: bool
+) -> None:
+    view = StateView.from_raw(
+        {"state": "SHOP", "ante_num": ante_num, "money": money}
+    )
+    alerts = view.alerts or []
+    assert any("未达 $25 满额利息线" in alert for alert in alerts) is expected
+    if expected:
+        assert any("非刚需过渡牌勿轻易重掷" in alert for alert in alerts)
+
+
+def test_shop_xmult_warning_uses_static_joker_classification() -> None:
+    def shop_alerts(ante_num: int, joker_keys: list[str]) -> list[str]:
+        jokers = [_raw_joker(key) for key in joker_keys]
+        view = StateView.from_raw(
+            {
+                "state": "SHOP",
+                "ante_num": ante_num,
+                "money": 30,
+                "jokers": {
+                    "count": len(jokers),
+                    "limit": 5,
+                    "cards": jokers,
+                },
+            }
+        )
+        return view.alerts or []
+
+    assert any("缺少 ×Mult 乘区" in a for a in shop_alerts(4, []))
+    assert any("缺少 ×Mult 乘区" in a for a in shop_alerts(4, ["j_abstract"]))
+    assert not any("缺少 ×Mult 乘区" in a for a in shop_alerts(4, ["j_cavendish"]))
+    assert not any("缺少 ×Mult 乘区" in a for a in shop_alerts(3, []))
+
+
+@pytest.mark.parametrize(
+    ("joker_key", "card_kwargs", "expected"),
+    [
+        ("j_hanging_chad", {"rank": "King"}, True),
+        ("j_photograph", {"enhancement": "Glass Card"}, True),
+        ("j_hanging_chad", {"edition": "Foil"}, True),
+        ("j_hanging_chad", {}, False),
+    ],
+)
+def test_selecting_hand_first_trigger_joker_reorder_alert(
+    joker_key: str, card_kwargs: dict[str, Any], expected: bool
+) -> None:
+    if not card_kwargs:
+        card = _raw_play_card("2", "Spades")
+    elif "rank" in card_kwargs:
+        card = _raw_play_card(card_kwargs["rank"], "Spades")
+    else:
+        card = _raw_play_card("2", "Spades", **card_kwargs)
+    view = _selecting_view([card], joker_keys=[joker_key])
+    alerts = view.alerts or []
+    assert any("reorder_hand" in alert for alert in alerts) is expected
+
+    # 没有依赖首张计分牌的小丑时，即使手里有人头牌也不提示。
+    without_joker = _selecting_view([_raw_play_card("King", "Spades")], joker_keys=[])
+    assert not any(
+        "reorder_hand" in alert for alert in (without_joker.alerts or [])
+    )
